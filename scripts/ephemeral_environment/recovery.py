@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from .common import Error, ROOTS, digest
-from .runtime import CommandError
+from .runtime import CommandError, operation_step
 
 
 class Recovery:
@@ -218,16 +218,19 @@ class Recovery:
         if self.meta["roots"]:
             for key in ROOTS:
                 self.state_check(key)
-            self.cleanup_boundary_consumers(yes=yes, account=account)
-            self.cleanup_bedrock_payloads(yes=yes, account=account)
+            with operation_step("Clean up Boundary sessions and investigation resources"):
+                self.cleanup_boundary_consumers(yes=yes, account=account)
+            with operation_step("Clean up owned Bedrock logging and payloads"):
+                self.cleanup_bedrock_payloads(yes=yes, account=account)
         for key in reversed(ROOTS):
             record = self.meta["roots"].get(key)
             if (record and record.get("state_hash") and record.get("touched", True)
                     and not record.get("destroyed")):
                 self._generation = record.get("generation", self.meta["active_generation"])
                 try:
-                    self.check_work()
-                    self.plan_apply(key, destroy=True, yes=yes, account=account)
+                    with operation_step(f"Destroy Terraform stack: {key}"):
+                        self.check_work()
+                        self.plan_apply(key, destroy=True, yes=yes, account=account)
                 finally:
                     self._generation = None
         for component, repository in self.meta.get("repositories", {}).items():
@@ -244,18 +247,19 @@ class Recovery:
             if not any(t["Key"] == "EphemeralOwner" and t["Value"] == self.meta["owner"]
                        for t in tags.get("tags", [])):
                 raise Error("Refusing to delete an unowned ECR repository")
-            self.approve(f"Delete owned ECR repository {repository}, including its images", yes)
-            self.guard_account(account, yes)
-            self.meta.setdefault("pending_ecr_deletions", {})[component] = {
-                "repository": repository, "arn": arn,
-                "account_id": self.config["account_id"], "region": self.config["region"],
-                "owner": self.meta["owner"], "owner_verified": True,
-            }
-            self.save()
-            self.aws("ecr", "delete-repository", "--repository-name", repository, "--force")
-            self.meta.setdefault("deleted_repositories", []).append(repository)
-            self.meta["pending_ecr_deletions"].pop(component)
-            self.save()
+            with operation_step(f"Delete ECR repository: {repository}"):
+                self.approve(f"Delete owned ECR repository {repository}, including its images", yes)
+                self.guard_account(account, yes)
+                self.meta.setdefault("pending_ecr_deletions", {})[component] = {
+                    "repository": repository, "arn": arn,
+                    "account_id": self.config["account_id"], "region": self.config["region"],
+                    "owner": self.meta["owner"], "owner_verified": True,
+                }
+                self.save()
+                self.aws("ecr", "delete-repository", "--repository-name", repository, "--force")
+                self.meta.setdefault("deleted_repositories", []).append(repository)
+                self.meta["pending_ecr_deletions"].pop(component)
+                self.save()
         self.meta["status"] = "destroyed"
         self.save()
 

@@ -18,7 +18,7 @@ from .output import environment_payload, print_result
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("create", "deploy", "destroy", "status", "recover", "reset"))
+    parser.add_argument("action", choices=("create", "deploy", "finalize", "destroy", "status", "recover", "reset"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--commit", help="Commit to snapshot instead of the current working tree")
@@ -51,6 +51,8 @@ def main(argv=None):
                 else:
                     env.refresh_source(args.commit, args.yes, args.account_id)
                 env.deploy(args.yes, args.account_id)
+            elif args.action == "finalize":
+                env.finalize(args.yes, args.account_id)
             elif args.action == "destroy":
                 env.destroy(args.yes, args.account_id)
             elif args.action == "recover":

@@ -278,7 +278,8 @@ class BoundaryCleanup:
             arns = [t["arn"] for t in tasks if t["cluster"] == cluster]
             for offset in range(0, len(arns), 100):
                 self.aws("ecs", "wait", "tasks-stopped", "--cluster", cluster,
-                         "--tasks", *arns[offset:offset + 100], json_output=False)
+                         "--tasks", *arns[offset:offset + 100], json_output=False,
+                         progress_label="Waiting for Boundary tasks to stop")
         for definition in current["task_definitions"]:
             self.aws("ecs", "deregister-task-definition", "--task-definition", definition["arn"])
         for point in current["access_points"]:

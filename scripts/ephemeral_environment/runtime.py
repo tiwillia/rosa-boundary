@@ -1,5 +1,6 @@
 """Credential-isolated subprocess execution and private failure diagnostics."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import selectors
 import subprocess
 import tempfile
+import time
 
 from .common import Error, canonical, private_directory
 
@@ -28,6 +30,17 @@ _TF_SUMMARY = re.compile(
     r"Apply complete! Resources: [0-9]+ added, [0-9]+ changed, [0-9]+ destroyed\.|"
     r"Destroy complete! Resources: [0-9]+ destroyed\.)"
 )
+_BUILD_STEP = re.compile(rb"(?:\[([0-9]{1,3}/[0-9]{1,3})\] )?STEP ([0-9]{1,3}/[0-9]{1,3}): ")
+_PROGRESS_INTERVAL = 30
+
+
+@contextmanager
+def operation_step(label):
+    """Frame an operator-visible step; only report completion on success."""
+    divider = "=" * 78
+    print(f"\n{divider}\n  STARTING: {label}\n{divider}", flush=True)
+    yield
+    print(f"{divider}\n  COMPLETE: {label}\n{divider}\n", flush=True)
 
 
 def _terraform_progress(line):
@@ -45,12 +58,29 @@ def _terraform_progress(line):
         print(text, flush=True)
 
 
-def _run_with_terraform_progress(args, **kwargs):
+def _build_progress(line):
+    match = _BUILD_STEP.match(line)
+    if match:
+        stage, step = match.groups()
+        prefix = f"Stage {stage.decode()}, step" if stage else "Step"
+        print(f"  {prefix} {step.decode()}", flush=True)
+
+
+def _run_with_progress(args, *, label, render, **kwargs):
     """Drain both pipes concurrently while retaining the original private bytes."""
     input_data = kwargs.pop("input")
     with subprocess.Popen(args, stdin=subprocess.PIPE if input_data is not None else None,
                           **kwargs) as process:
         try:
+            start = time.monotonic()
+            next_update = start + _PROGRESS_INTERVAL
+
+            def heartbeat():
+                now = time.monotonic()
+                if label and now >= next_update and process.poll() is None:
+                    print(f"{label}: still waiting ({int(now - start)}s elapsed)", flush=True)
+                return now + _PROGRESS_INTERVAL if now >= next_update else next_update
+
             captured = {process.stdout: [], process.stderr: []}
             pending = b""
             oversized = False
@@ -65,7 +95,8 @@ def _run_with_terraform_progress(args, **kwargs):
                 elif process.stdin:
                     process.stdin.close()
                 while selector.get_map():
-                    for event, _ in selector.select():
+                    timeout = max(0, next_update - time.monotonic()) if label else None
+                    for event, _ in selector.select(timeout):
                         pipe = event.fileobj
                         if pipe is process.stdin:
                             try:
@@ -79,12 +110,12 @@ def _run_with_terraform_progress(args, **kwargs):
                         chunk = os.read(pipe.fileno(), 65536)
                         if not chunk:
                             selector.unregister(pipe)
-                            if pipe is process.stdout and pending and not oversized:
-                                _terraform_progress(pending)
+                            if render and pipe is process.stdout and pending and not oversized:
+                                render(pending)
                             continue
                         captured[pipe].append(chunk)
-                        if pipe is not process.stdout:
-                            continue  # stderr always remains private.
+                        if not render or pipe is not process.stdout:
+                            continue
                         lines = chunk.split(b"\n")
                         for index, part in enumerate(lines):
                             # Limit the display parser, not the retained diagnostics.
@@ -94,8 +125,15 @@ def _run_with_terraform_progress(args, **kwargs):
                                 pending += part
                             if index < len(lines) - 1:
                                 if not oversized:
-                                    _terraform_progress(pending)
+                                    render(pending)
                                 pending, oversized = b"", False
+                    if label:
+                        next_update = heartbeat()
+            while label and process.poll() is None:
+                try:
+                    process.wait(timeout=max(0, next_update - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    next_update = heartbeat()
             return subprocess.CompletedProcess(
                 args, process.wait(), b"".join(captured[process.stdout]),
                 b"".join(captured[process.stderr]),
@@ -108,7 +146,7 @@ def _run_with_terraform_progress(args, **kwargs):
 
 
 class CommandError(Error):
-    """Private in-memory diagnostics for classifying documented AWS failures."""
+    """Safe error message with private stderr for classifying known failures."""
 
     def __init__(self, message, stderr=b""):
         super().__init__(message)
@@ -136,17 +174,25 @@ class Runner:
         self.lock_fd = None
 
     def run(self, args, cwd=None, input=None, extra_env=None, ok_codes=(0,), build=False, log=False,
-            terraform_progress=False):
+            terraform_progress=False, inherit_lock=True, progress_label=None):
         env = clean_environment() if build else dict(self.env)
         env.update(extra_env or {})
         try:
-            # This is deliberately not a generic raw-log streaming facility.
-            run = _run_with_terraform_progress if terraform_progress and not build else subprocess.run
-            options = {} if terraform_progress and not build else {"check": False}
+            # Only caller-owned labels and selected progress metadata reach the terminal.
+            render = (_build_progress if build and progress_label else
+                      _terraform_progress if terraform_progress and not build else None)
+            if progress_label:
+                print(f"{progress_label}...", flush=True)
+            if render or progress_label:
+                run = _run_with_progress
+                options = {"label": progress_label, "render": render}
+            else:
+                run = subprocess.run
+                options = {"check": False}
             result = run(
                 [str(x) for x in args], cwd=cwd, env=env, input=input,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
-                pass_fds=(self.lock_fd,) if self.lock_fd is not None else (),
+                pass_fds=(self.lock_fd,) if inherit_lock and self.lock_fd is not None else (),
             )
         except OSError:
             raise Error(f"Cannot execute {Path(str(args[0])).name}") from None
@@ -162,8 +208,8 @@ class Runner:
                         output = output.replace(env[key].encode(), b"[REDACTED BUILD SECRET]")
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(output)
-                raise Error(f"{Path(str(args[0])).name} failed (exit {result.returncode}); "
-                            f"private diagnostics: {filename}")
+                raise CommandError(f"{Path(str(args[0])).name} failed (exit {result.returncode}); "
+                                   f"private diagnostics: {filename}", result.stderr)
             # Vault, STS/ECR credentials and Secrets Manager are never logged.
             raise CommandError(f"{Path(str(args[0])).name} failed (exit {result.returncode}); "
                                "output withheld because it may contain credentials", result.stderr)

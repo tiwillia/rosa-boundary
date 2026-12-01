@@ -20,7 +20,7 @@ from .common import Error, ROOTS, SCHEMA, canonical, digest, private_directory, 
 from .readiness import Readiness
 from .recovery import Recovery
 from .reset import Reset
-from .runtime import Runner
+from .runtime import Runner, operation_step
 from .snapshot import snapshot, tree_manifest
 from .terraform import Terraform
 from .workspace import Workspace
@@ -236,30 +236,74 @@ class Environment(Workspace, Terraform, Cloud, Artifacts, Readiness, Recovery, R
         self.approve(
             f"Source snapshot\n  {self.meta['source']['fingerprint']}\n"
             "  Plans and deployment progress follow after approval.", yes)
-        credentials = self.vault_credentials()
+        with operation_step("Build the local Boundary CLI profile helper"):
+            try:
+                helper = self.build_profile_cli()
+            except Error as error:
+                raise Error(f"{error}\nThis attempt stopped before image publication or Terraform apply. "
+                            "Fix the local build and retry make ephemeral-env.") from None
+        with operation_step("Read Trusted Actions credentials from Vault"):
+            credentials = self.vault_credentials(interactive=not yes)
         redeploy_ta = bool(self.meta["roots"].get("ta-regional", {}).get("touched"))
         self.meta["status"] = "deploying"
         self.save()
+        print("Preparing container image publication...", flush=True)
         self.publish_images()
         network = None
         for key in ROOTS:
             if key == "boundary-regional":
-                self.build_lambda()
-            variables = self.variables(key, network)
-            self.plan_apply(key, variables, yes=yes, account=account)
-            if key == "boundary-network":
-                network = self.outputs(key)
+                with operation_step("Prepare the Boundary Lambda package"):
+                    self.build_lambda()
+            with operation_step(f"Apply Terraform stack: {key}"):
+                variables = self.variables(key, network)
+                self.plan_apply(key, variables, yes=yes, account=account)
+                if key == "boundary-network":
+                    network = self.outputs(key)
             if key == "ta-global":
-                self.put_credentials(self.outputs(key)["secretsmanager_secret_arn"], credentials)
+                with operation_step("Populate Trusted Actions credentials in AWS Secrets Manager"):
+                    self.put_credentials(self.outputs(key)["secretsmanager_secret_arn"], credentials)
             if key == "ta-regional" and redeploy_ta:
-                self.refresh_ta_service()
+                with operation_step("Restart the Trusted Actions ECS service"):
+                    self.refresh_ta_service()
         self.meta["outputs"] = {
             "boundary": self.outputs("boundary-regional"),
             "trusted_actions": self.outputs("ta-regional"),
         }
         self.meta["outputs_generation"] = self.generation
         self.save()
-        self.write_connection()
-        self.verify_deployment()
-        self.meta["status"] = "deployed"
-        self.save()
+        self._finish_deployment(helper)
+
+    def finalize(self, yes=False, account=None):
+        """Finish profile registration and AWS read-only readiness checks."""
+        self.load()
+        if (self.meta["status"] != "deploying"
+                or self.meta.get("outputs_generation") != self.generation
+                or not self.meta.get("secret_version_id")
+                or any(self.meta.get(key) for key in (
+                    "pending_ecr", "pending_publications", "pending_ecr_deletions"
+                ))):
+            raise Error("Cannot finalize: no complete apply checkpoint for this deployment. "
+                        "Check make ephemeral-env-status before retrying deploy or recovering.")
+        for key in ROOTS:
+            record = self.meta["roots"].get(key, {})
+            if (not record.get("touched") or record.get("destroyed") is not False
+                    or not record.get("state_hash") or record.get("pending_plan")
+                    or record.get("generation") != self.generation):
+                raise Error(f"Cannot finalize: {key} has no completed apply for this source generation.")
+            self.state_check(key)
+        self.guard_account(account, yes)
+        self._finish_deployment()
+
+    def _finish_deployment(self, helper=None):
+        try:
+            with operation_step("Register the local Boundary CLI profile"):
+                self.write_connection(helper=helper)
+            with operation_step("Verify deployment readiness"):
+                self.verify_deployment()
+                self.meta["status"] = "deployed"
+                self.save()
+        except Error as error:
+            raise Error(f"{error}\nAll Terraform stacks were applied, but deployment finalization "
+                        "did not finish. After correcting the problem, retry with "
+                        "make ephemeral-env-finalize (same EPHEMERAL_CONFIG and EPHEMERAL_NAME). "
+                        "Do not reset or reapply the environment for this step.") from None

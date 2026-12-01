@@ -16,7 +16,30 @@ from .runtime import CommandError
 
 
 class Readiness:
-    def write_cli_profile(self, profile):
+    def build_profile_cli(self):
+        self.check_work()
+        helper = self.source.parent / "profile-cli"
+        try:
+            self.runner.run(["make", "build-cli", f"CLI_BIN={helper}"],
+                            cwd=self.work, build=True, log=True,
+                            progress_label="Building the local Boundary CLI profile helper")
+        except CommandError as error:
+            version = re.search(
+                rb"(?m)^go: go\.mod requires go >= ([0-9]+\.[0-9]+(?:\.[0-9]+)?) "
+                rb"\(running go ([0-9]+\.[0-9]+(?:\.[0-9]+)?); GOTOOLCHAIN=local\)\r?$",
+                error.stderr,
+            )
+            detail = ""
+            if version:
+                required, running = (part.decode("ascii") for part in version.groups())
+                detail = (f"The selected source requires Go {required} or newer, but the local "
+                          f"toolchain on PATH is Go {running}. Put a compatible Go binary first on "
+                          "PATH. The build does not inherit your shell's GOTOOLCHAIN setting. ")
+            raise Error(f"Could not build the local Boundary CLI profile helper. {detail}{error}") from None
+        self.check_work()
+        return helper
+
+    def write_cli_profile(self, profile, *, helper=None):
         """Use the selected source's CLI to merge YAML, never hand-parse it.
 
         Config init preserves other named profiles and the active selection.
@@ -29,10 +52,8 @@ class Readiness:
             raise Error("XDG_CONFIG_HOME must be absolute for CLI profile registration")
         directory = config_home / "rosa-boundary"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        helper = self.source.parent / "profile-cli"
-        self.runner.run(["make", "build-cli", f"CLI_BIN={helper}"],
-                        cwd=self.work, build=True, log=True)
-        self.check_work()
+        if helper is None:
+            helper = self.build_profile_cli()
         args = [
             str(helper), "config", "init", "--name", self.name,
             "--auto-discover=false", "--overwrite", "--yes", "--use-device-code=false",
@@ -123,7 +144,7 @@ class Readiness:
         self.meta["expected_ta_deployment"] = primary[0]["id"]
         self.save()
 
-    def write_connection(self):
+    def write_connection(self, *, helper=None):
         ta = self.meta["outputs"]["trusted_actions"]
         boundary = self.meta["outputs"]["boundary"]
         endpoint = self.ta_endpoint(ta)
@@ -141,7 +162,7 @@ class Readiness:
             "ecs_cluster_name": boundary["ecs_cluster_name"],
             "efs_filesystem_id": boundary["efs_filesystem_id"],
         }
-        config_path = self.write_cli_profile(profile)
+        config_path = self.write_cli_profile(profile, helper=helper)
         self.meta["connection"] = {
             "trusted_actions_url": endpoint,
             "usage": "Private endpoint; reach from Boundary sessions in this environment's VPC",
@@ -162,7 +183,8 @@ class Readiness:
         ta = self.meta["outputs"]["trusted_actions"]
         service_name = self.state_resource("ta-regional", "aws_ecs_service", "app")["name"]
         self.aws("ecs", "wait", "services-stable", "--cluster", ta["ecs_cluster_name"],
-                 "--services", service_name, json_output=False)
+                 "--services", service_name, json_output=False,
+                 progress_label="Waiting for the Trusted Actions ECS service to stabilize")
         services = self.aws("ecs", "describe-services", "--cluster", ta["ecs_cluster_name"],
                             "--services", service_name)
         if services.get("failures") or len(services.get("services", [])) != 1:

@@ -39,6 +39,19 @@ class ProfileRegistrationTests(Fixture):
             },
         }
 
+    def test_profile_helper_reports_incompatible_go_without_raw_stderr(self):
+        env = self.prepared()
+        env.runner.run.side_effect = CommandError(
+            "make failed (exit 2); private diagnostics: /private/command.log",
+            b"go: go.mod requires go >= 1.27.4 (running go 1.27.3; GOTOOLCHAIN=local)\n"
+            b"synthetic sensitive diagnostic\n",
+        )
+        with self.assertRaisesRegex(eph.Error, r"requires Go 1\.27\.4.*Go 1\.27\.3") as caught:
+            env.build_profile_cli()
+        self.assertIn("PATH", str(caught.exception))
+        self.assertIn("/private/command.log", str(caught.exception))
+        self.assertNotIn("synthetic sensitive", str(caught.exception))
+
     def test_standard_xdg_profile_uses_source_built_cli_and_preserves_selection(self):
         env = self.prepared()
         self.connection(env)

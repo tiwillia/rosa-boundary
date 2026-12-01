@@ -91,9 +91,17 @@ agent inference test; see [model access](bedrock-model-access.md).
 
 ### Log in to Vault
 
-The deployment reads your Vault secret using the Vault CLI. Configuring
-`vault.address` and `vault.path` does **not** log you in. A missing or expired
-login blocks deployment before image publication and AWS resource creation.
+The deployment reads your Vault secret using the Vault CLI. If your saved login
+or exported `VAULT_TOKEN` works, there's no login prompt. If Vault reports a
+missing or invalid CLI session, interactive `make ephemeral-env` offers to open
+a browser. Answer `y` only if your server supports Vault OIDC at the default
+mount and role. After login succeeds, the deployment retries the read once,
+before image publication or AWS resource creation.
+
+Use the manual steps below if your server uses a custom mount, role, or another
+login method, if the browser doesn't open, or if the deploy runs without a
+terminal or with `--yes`. An exported `VAULT_TOKEN` also disables the browser
+prompt so the deployment doesn't override an explicitly supplied credential.
 
 1. Point the interactive CLI at the **same HTTPS address as `vault.address`**
    in your private config (or the `VAULT_ADDR` used when that field is omitted):
@@ -141,9 +149,8 @@ login blocks deployment before image publication and AWS resource creation.
    vault token lookup -format=json >/dev/null
    ```
 
-   Then retry `make ephemeral-env`. The deployment uses the saved CLI login or
-   an intentionally supplied `VAULT_TOKEN`; it never performs login for you.
-   No environment reset is needed after this Vault-read failure.
+   Then retry `make ephemeral-env`. No environment reset is needed after this
+   Vault-read failure.
 
 If login works but deployment still cannot read the secret, verify policy
 access to the exact `vault.path` in your config, including `/data/` for KV v2.
@@ -388,6 +395,13 @@ verify external references. A later deploy selects source again. Changing config
 requires a different name or a verified local-only reset of an unused record,
 not hand-editing the ownership record.
 
+After approval, deploy names the current step: Vault read, image build or push,
+Lambda packaging, Terraform operation, or ECS readiness wait. Image builds show
+Podman step numbers without printing build commands or logs. A step that runs
+for more than 30 seconds prints elapsed time so you can tell what deploy is
+waiting for. “Still waiting” means the command hasn't exited; it does not prove
+the underlying work is advancing.
+
 ### Early failures and local configuration records
 
 The first deploy attempt saves local ownership metadata and empty Terraform
@@ -476,11 +490,13 @@ a missing terminal. The optional
 `EPHEMERAL_ARGS="--yes --account-id $APPROVED_ACCOUNT_ID"` requires the explicit
 account to match both config and STS; use only for separately authorized scope.
 
-Terraform resource lifecycle progress, including repeated "Still destroying..."
-messages, is displayed while commands run. Raw plan values, build output and
-credential-bearing command responses are not streamed. Complete failed-command
-diagnostics remain in the private log file identified by the error; full plans
-remain in their private review files.
+Deploy and destroy use `STARTING` and `COMPLETE` banners to name each major
+step, including each Terraform stack. Terraform's own `Apply complete!` only
+means that stack's apply finished, not that the whole operation finished.
+Terraform resource lifecycle progress, including repeated `Still destroying...`
+messages, is displayed within each stack's banner. Raw plan values, build output
+and credential-bearing responses are not streamed. Failed-command diagnostics and
+full plans remain private.
 
 Apply order: Boundary account → Boundary network → TA global → TA regional →
 Boundary regional. Both regional roots share the network. Without `ta_tls`,
@@ -537,16 +553,26 @@ Deployment creates or updates a named CLI profile matching `EPHEMERAL_NAME` in
 your regular `${XDG_CONFIG_HOME:-$HOME/.config}/rosa-boundary/config.yaml`.
 Other named profiles and an existing active selection are preserved; the first
 profile becomes active only if there was no active selection. The automation
-builds its profile-registration helper from the selected source and uses
+builds its profile-registration helper from the selected source before
+publishing images or applying Terraform. Put a Go toolchain that meets the
+selected source's `go.mod` requirement on `PATH`. The isolated build does not
+inherit your shell's `GOTOOLCHAIN` setting. After apply, registration uses
 `config init --auto-discover=false --overwrite --yes` against a private staged
 copy, without hand-parsing your YAML. Before atomically replacing the real config,
 it checks the proposed document with `rosa-boundary config list-profiles` using
 the installed CLI on `PATH`, if present. If that CLI cannot read the source's
 schema (for example, an older CLI that does not recognize `ocm_url`), registration
 fails without changing your config. Run `make install-cli` from the selected
-source and retry; this local repair does not require an AWS redeployment.
+source and retry with `make ephemeral-env-finalize`.
 Invalid or symlinked config files are refused rather than overwritten.
 No authentication or AWS calls are performed by profile registration.
+
+If all five stacks applied but CLI registration or readiness failed, fix the
+reported problem and run `make ephemeral-env-finalize` with the same
+`EPHEMERAL_CONFIG` and `EPHEMERAL_NAME`. It verifies the completed checkpoint,
+retries local CLI setup and reads AWS readiness. It does not apply Terraform,
+build or push images, reread Vault, or change AWS resources. Do not use this
+target to recover an interrupted Terraform apply.
 
 Use a current CLI with the explicit profile name, for example:
 

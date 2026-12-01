@@ -1,8 +1,9 @@
 """Command-response diagnostics must identify operations without disclosing data."""
 
 import os
+import subprocess
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from ephemeral_environment.common import Error
 from ephemeral_environment.runtime import CommandError, Runner
@@ -10,6 +11,16 @@ from test_ephemeral_env import Fixture
 
 
 class JSONDiagnosticsTests(unittest.TestCase):
+    def test_browser_launch_can_capture_output_without_inheriting_deployment_lock(self):
+        runner = Runner()
+        runner.lock_fd = 42
+        result = subprocess.CompletedProcess([], 0, b"private stdout", b"private stderr")
+        with patch("ephemeral_environment.runtime.subprocess.run", return_value=result) as run:
+            runner.run(["vault", "login"], inherit_lock=False)
+        self.assertEqual(run.call_args.kwargs["pass_fds"], ())
+        self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
+
     def test_explicit_empty_response_allowance_is_not_forwarded_to_subprocess(self):
         for output in (b"", b" \n"):
             with self.subTest(output=output):
@@ -59,6 +70,77 @@ class JSONDiagnosticsTests(unittest.TestCase):
 
 
 class CloudJSONLabelsTests(Fixture):
+    def test_vault_reuses_session_or_offers_oidc_and_retries_once(self):
+        env = self.env()
+        args = self.config["vault"]
+        read = call(["vault", "read", "-format=json", args["path"]],
+                    extra_env={"VAULT_ADDR": args["address"]},
+                    progress_label="Reading Trusted Actions credentials from Vault")
+        login = call(["vault", "login", "-no-print", "-method=oidc", "abort_on_error=true"],
+                     extra_env={"VAULT_ADDR": args["address"], "DISPLAY": ":9"}, inherit_lock=False)
+        success = (b'{"data":{"trusted_actions_sa_client_id":"test-id",'
+                   b'"trusted_actions_sa_client_secret":"test-secret",'
+                   b'"trusted_actions_backplane_url":"https://backplane.example.org"}}')
+        denied = CommandError("test failure", b"Code: 403. Errors:\n\n* permission denied\n")
+        for steps, calls in (
+            ([success], [read]),
+            ([CommandError("test failure", b"Code: 403. Errors:\n\n"
+                           b"* 2 errors occurred:\n\t* permission denied\n\t* invalid token\n"),
+              b"", success], [read, login, read]),
+            ([denied, b"\n", b"", success],
+             [read, call(["vault", "print", "token"], extra_env={"VAULT_ADDR": args["address"]}),
+              login, read]),
+        ):
+            with self.subTest(commands=calls), patch.dict(os.environ, {"DISPLAY": ":9"}, clear=True), \
+                    patch("sys.stdin.isatty", return_value=True), \
+                    patch("builtins.input", return_value="y") as prompt, patch("builtins.print"):
+                env.runner.run = Mock(side_effect=steps)
+                self.assertEqual(env.vault_credentials(interactive=True)["client_id"], "test-id")
+                self.assertEqual(env.runner.run.call_args_list, calls)
+                self.assertEqual(prompt.call_count, int(login in calls))
+
+    def test_vault_does_not_prompt_for_policy_path_connection_or_noninteractive_failures(self):
+        env = self.env()
+        invalid = b"Code: 403. Errors:\n\n* permission denied* invalid token\n"
+        denied = b"Code: 403. Errors:\n\n* permission denied\n"
+        for stderr, interactive, tty, token, probe in (
+            (denied, True, True, "", b"synthetic-private-token"),
+            (denied, True, True, "", CommandError("unsupported CLI command")),
+            (b"No value found at private/reference", True, True, "", None),
+            (b"x509: certificate signed by unknown authority", True, True, "", None),
+            (invalid, False, True, "", None),
+            (invalid, True, False, "", None),
+            (invalid, True, True, "synthetic-exported-token", None),
+        ):
+            with self.subTest(stderr=stderr, interactive=interactive, tty=tty), \
+                    patch.dict(os.environ, {"VAULT_TOKEN": token}, clear=True), \
+                    patch("sys.stdin.isatty", return_value=tty), patch("builtins.input") as prompt:
+                env.runner.run = Mock(side_effect=[CommandError("test failure", stderr), probe])
+                with self.assertRaisesRegex(Error, "Vault could not read") as caught:
+                    env.vault_credentials(interactive=interactive)
+                self.assertNotIn("synthetic-", str(caught.exception))
+                prompt.assert_not_called()
+                self.assertEqual(env.runner.run.call_count, 1 + int(probe is not None))
+
+    def test_vault_login_decline_failure_and_failed_retry_do_not_loop_or_leak(self):
+        env = self.env()
+        missing = CommandError("read failed", b"Code: 400. Errors:\n\n* missing client token\n")
+        login_error = CommandError("login failed", b"synthetic-private-login-output")
+        for answer, steps, expected in (
+            ("", [missing], "Vault could not read"),
+            ("y", [missing, login_error], "Vault browser login failed"),
+            ("y", [missing, b"", missing], "Vault could not read"),
+        ):
+            with self.subTest(expected=expected, commands=len(steps)), \
+                    patch.dict(os.environ, clear=True), patch("sys.stdin.isatty", return_value=True), \
+                    patch("builtins.input", return_value=answer) as prompt, patch("builtins.print"):
+                env.runner.run = Mock(side_effect=steps)
+                with self.assertRaisesRegex(Error, expected) as caught:
+                    env.vault_credentials(interactive=True)
+                self.assertNotIn("synthetic-private-login-output", str(caught.exception))
+                prompt.assert_called_once()
+                self.assertEqual(env.runner.run.call_count, len(steps))
+
     def test_vault_null_data_reports_versioned_kv_path_guidance_without_warning_contents(self):
         env = self.env()
         env.runner.run = Mock(return_value=(

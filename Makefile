@@ -172,11 +172,16 @@ EPHEMERAL_NAME ?= $(shell id -un 2>/dev/null)
 EPHEMERAL_COMMIT ?=
 EPHEMERAL_ARGS ?=
 
-.PHONY: ephemeral-env ephemeral-env-destroy ephemeral-env-reset ephemeral-env-status test-ephemeral-env
+.PHONY: ephemeral-env ephemeral-env-finalize ephemeral-env-destroy ephemeral-env-reset ephemeral-env-status test-ephemeral-env
 ephemeral-env: ## Deploy Boundary + Trusted Actions (config path and account name default)
 	@test -n "$(EPHEMERAL_NAME)" || { echo "Set EPHEMERAL_NAME to select an environment; see docs/runbooks/ephemeral-development-environment.md"; exit 1; }
 	@test -n "$(EPHEMERAL_CONFIG)" || { echo "EPHEMERAL_CONFIG must not be empty; omit it to use the default config path"; exit 1; }
 	@python3 scripts/ephemeral_env.py deploy --config "$(EPHEMERAL_CONFIG)" --name "$(EPHEMERAL_NAME)" $(if $(EPHEMERAL_COMMIT),--commit "$(EPHEMERAL_COMMIT)") $(EPHEMERAL_ARGS)
+
+ephemeral-env-finalize: ## Finish CLI profile registration and readiness checks after a completed apply
+	@test -n "$(EPHEMERAL_NAME)" || { echo "Set EPHEMERAL_NAME to select an environment"; exit 1; }
+	@test -n "$(EPHEMERAL_CONFIG)" || { echo "Set EPHEMERAL_CONFIG to select the original environment config"; exit 1; }
+	@python3 scripts/ephemeral_env.py finalize --config "$(EPHEMERAL_CONFIG)" --name "$(EPHEMERAL_NAME)" $(EPHEMERAL_ARGS)
 
 ephemeral-env-destroy: ## Destroy only the recorded ephemeral environment
 	@test -n "$(EPHEMERAL_NAME)" || { echo "Set EPHEMERAL_NAME to select an environment"; exit 1; }
@@ -349,6 +354,7 @@ help:
 	@echo ""
 	@echo "Ephemeral Development Environment (Boundary + Trusted Actions):"
 	@echo "  make ephemeral-env         - Deploy from working tree (optional EPHEMERAL_COMMIT)"
+	@echo "  make ephemeral-env-finalize - Retry CLI profile setup and readiness after all stacks applied"
 	@echo "  make ephemeral-env-status  - Show recorded deployment status"
 	@echo "  make ephemeral-env-destroy - Destroy the recorded ephemeral environment"
 	@echo "  make ephemeral-env-reset   - Archive an unused local record only (no AWS operations)"

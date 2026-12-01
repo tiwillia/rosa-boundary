@@ -77,7 +77,14 @@ def summary(action, payload):
         lines.extend(f"  {key}: {root_status(roots[key])}" for key in ROOTS if key in roots)
     if any(record.get("pending_plan") for record in roots.values()):
         lines.extend(("", "Next: review failure diagnostics; retry or use recover for interrupted work."))
-    if action == "deploy" and recorded_status(payload) == "deployed":
+    elif (action == "status" and payload["status"] == "deploying"
+          and payload.get("outputs_generation")
+          and payload["outputs_generation"] == payload["active_generation"]
+          and all(root_status(roots.get(key, {})) == "applied"
+                  and roots[key].get("generation") == payload["active_generation"] for key in ROOTS)):
+        lines.extend(("", "All stacks applied; CLI setup or readiness is incomplete.",
+                      "Next: fix the reported error, then run make ephemeral-env-finalize."))
+    if action in {"deploy", "finalize"} and recorded_status(payload) == "deployed":
         connection = payload["connection"]
         if connection.get("cli_command"):
             lines.append(f"CLI: {connection['cli_command']}")

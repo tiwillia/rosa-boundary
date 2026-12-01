@@ -57,6 +57,7 @@ class Terraform:
 
     def tf(self, key, *args):
         progress = args[0] in {"init", "validate", "plan", "apply", "destroy"}
+        label = f"Terraform {args[0]}: {key}" if progress else None
         # Existing Make targets own Boundary init/validate/plan/apply recipes.
         if key.startswith("boundary-") and args[0] in {"init", "validate", "plan", "apply"}:
             target, *extra = args
@@ -68,9 +69,9 @@ class Terraform:
             return self.runner.run(command, cwd=self.root(key), extra_env={
                 f"TF_CLI_ARGS_{target}": shlex.join(str(x) for x in extra),
                 "KEYCLOAK_ISSUER_URL": self.config["keycloak"]["issuer_url"],
-            }, log=True, terraform_progress=progress)
+            }, log=True, terraform_progress=progress, progress_label=label)
         return self.runner.run(["terraform", *args], cwd=self.root(key), log=True,
-                               terraform_progress=progress)
+                               terraform_progress=progress, progress_label=label)
 
     def outputs(self, key):
         self.check_work()

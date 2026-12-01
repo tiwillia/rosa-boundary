@@ -1,4 +1,4 @@
-"""Safe Terraform progress is timely without exposing captured subprocess data."""
+"""Safe deployment progress is timely without exposing captured subprocess data."""
 
 import contextlib
 import io
@@ -11,8 +11,27 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ephemeral_environment.common import Error
-from ephemeral_environment.runtime import CommandError, Runner, _terraform_progress
+from ephemeral_environment.runtime import CommandError, Runner, _terraform_progress, operation_step
 from ephemeral_environment.terraform import Terraform
+
+
+class OperationStepTests(unittest.TestCase):
+    def test_start_is_visible_immediately_and_completion_requires_success(self):
+        output = io.StringIO()
+        divider = "=" * 78
+        label = "Apply Terraform stack: boundary-network"
+        start = f"\n{divider}\n  STARTING: {label}\n{divider}\n"
+        with contextlib.redirect_stdout(output):
+            with operation_step(label):
+                self.assertEqual(output.getvalue(), start)
+                print("Apply complete! Resources: 1 added, 0 changed, 0 destroyed.")
+        self.assertIn(f"{divider}\n  COMPLETE: {label}\n{divider}\n", output.getvalue())
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(Error, "private failure"):
+            with operation_step(label):
+                raise Error("private failure")
+        self.assertEqual(output.getvalue(), start)
 
 
 class ProgressFilterTests(unittest.TestCase):
@@ -69,6 +88,54 @@ class ProgressFilterTests(unittest.TestCase):
 class ProgressProcessTests(unittest.TestCase):
     def command(self, code, *args):
         return [sys.executable, "-c", code, *map(str, args)]
+
+    def test_image_build_shows_step_numbers_but_not_build_output(self):
+        output = io.StringIO()
+        code = """
+import os
+os.write(1, b"[2/9] STEP 1/15: RUN echo synthetic-secret\\n")
+os.write(1, b"STEP 2/15: COPY private-path\\nsynthetic-build-output\\n")
+os.write(2, b"STEP 9/99: synthetic-build-error\\n")
+"""
+        with contextlib.redirect_stdout(output):
+            captured = Runner().run(self.command(code), build=True, progress_label="Building image")
+        self.assertIn(b"synthetic-secret", captured)
+        self.assertEqual(output.getvalue(), "Building image...\n  Stage 2/9, step 1/15\n  Step 2/15\n")
+
+    def test_quiet_wait_reports_elapsed_time_even_if_child_closes_its_output(self):
+        code = """
+import os, select, sys
+fd = int(sys.argv[1])
+if sys.argv[2] == "True":
+    os.close(1)
+    os.close(2)
+assert select.select([fd], [], [], 5)[0] and os.read(fd, 1) == b"x"
+"""
+        for close_pipes in (False, True):
+            with self.subTest(close_pipes=close_pipes):
+                reader, writer = os.pipe()
+                runner = Runner()
+                runner.lock_fd = reader
+
+                class HandshakeOutput(io.StringIO):
+                    released = False
+
+                    def flush(self):
+                        if not self.released and "still waiting" in self.getvalue():
+                            os.write(writer, b"x")
+                            self.released = True
+                        super().flush()
+
+                output = HandshakeOutput()
+                try:
+                    with contextlib.redirect_stdout(output), patch(
+                        "ephemeral_environment.runtime._PROGRESS_INTERVAL", 0.05
+                    ):
+                        runner.run(self.command(code, reader, close_pipes), progress_label="Waiting")
+                finally:
+                    os.close(reader)
+                    os.close(writer)
+                self.assertRegex(output.getvalue(), r"^Waiting\.\.\.\nWaiting: still waiting \(\d+s elapsed\)\n")
 
     def test_progress_is_flushed_before_child_can_exit_and_stderr_is_drained(self):
         read_fd, write_fd = os.pipe()
@@ -236,6 +303,8 @@ class TerraformProgressSelectionTests(unittest.TestCase):
                     args, kwargs = subject.runner.run.call_args
                     self.assertEqual(kwargs["terraform_progress"],
                                      operation in {"init", "validate", "plan", "apply", "destroy"})
+                    label = f"Terraform {operation}: {key}" if kwargs["terraform_progress"] else None
+                    self.assertEqual(kwargs["progress_label"], label)
                     self.assertTrue(kwargs["log"])
                     self.assertEqual(args[0][0], "make" if key.startswith("boundary-")
                                      and operation in {"init", "validate", "plan", "apply"}

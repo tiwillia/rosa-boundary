@@ -201,41 +201,84 @@ class Cloud:
             raise Error("Live Bedrock invocation logging differs from this environment's owned "
                         "configuration; refusing to overwrite it")
 
-    def vault_credentials(self):
+    def _offer_vault_login(self, error, env):
+        response = re.search(rb"(?m)^Code: (?:400|403)\. Errors:\s*", error.stderr)
+        if not response:
+            return False
+        errors = {item.strip() for item in error.stderr[response.end():].split(b"* ")}
+        if not errors.intersection({b"invalid token", b"missing client token"}):
+            if errors - {b""} != {b"permission denied"}:
+                return False
+            # Some Vault versions report a bare 403 for both no token and denied ACLs.
+            # Ask the CLI's token helper, capturing the result without logging it.
+            try:
+                if self.runner.run(["vault", "print", "token"], extra_env=env).strip():
+                    return False
+            except CommandError:
+                return False
+        try:
+            answer = input(f"No valid Vault session for {env['VAULT_ADDR']}. "
+                           "Open a browser to log in with default Vault OIDC? [y/N] ")
+        except EOFError:
+            return False
+        if answer.strip().lower() not in {"y", "yes"}:
+            return False
+        print("Complete Vault login in your browser. The secret read will retry once.", flush=True)
+        desktop = {key: os.environ[key] for key in (
+            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        ) if key in os.environ}
+        try:
+            # The browser can outlive deployment and must not inherit its lock.
+            self.runner.run(["vault", "login", "-no-print", "-method=oidc", "abort_on_error=true"],
+                            extra_env={**env, **desktop}, inherit_lock=False)
+        except CommandError:
+            raise Error("Vault browser login failed. Output withheld because it may contain "
+                        "credentials. Use the approved manual login for this Vault server; see "
+                        "docs/runbooks/ephemeral-development-environment.md#log-in-to-vault.") from None
+        return True
+
+    def vault_credentials(self, *, interactive=False):
         c = self.config["vault"]
         env = {"VAULT_ADDR": c["address"]}
         # Only Vault receives the caller's session token.
         if os.environ.get("VAULT_TOKEN"):
             env["VAULT_TOKEN"] = os.environ["VAULT_TOKEN"]
-        try:
-            data = self.runner.json(["vault", "read", "-format=json", c["path"]],
-                                    label="vault read", extra_env=env)
-        except CommandError:
-            raise Error(
-                "Vault could not read the configured secret. You may not be logged in, "
-                "your token may have expired, or your token may lack read permission. "
-                "Response contents withheld because they may contain credentials.\n"
-                "Log in to the same Vault server configured for this environment:\n"
-                f"  export VAULT_ADDR={shlex.quote(c['address'])}\n"
-                "If VAULT_TOKEN contains an expired token, unset VAULT_TOKEN first; "
-                "it overrides the CLI's saved login.\n"
-                "For a server with approved OIDC/browser login:\n"
-                "  vault login -no-print -method=oidc\n"
-                "Use your administrator's auth mount/role if different (for example "
-                "-path=<approved-auth-mount> role=<approved-role>); OIDC is not assumed "
-                "to be enabled on every Vault server.\n"
-                "For an existing approved token instead:\n"
-                "  vault login -no-print\n"
-                "Enter the token at the hidden prompt, never as a command argument. "
-                "Login saves it in the Vault CLI token helper, not the deployment config.\n"
-                "Verify the login without displaying its token:\n"
-                "  vault token lookup -format=json >/dev/null\n"
-                "Then retry make ephemeral-env; no reset is needed for this failure. "
-                "If login succeeds but the read still fails, check policy access to vault.path "
-                "(including /data/ for KV v2), server connectivity and CA trust. "
-                "Do not paste token/secret responses into chat or logs.\n"
-                "See docs/runbooks/ephemeral-development-environment.md#log-in-to-vault."
-            ) from None
+        while True:
+            try:
+                data = self.runner.json(["vault", "read", "-format=json", c["path"]],
+                                        label="vault read", extra_env=env,
+                                        progress_label="Reading Trusted Actions credentials from Vault")
+                break
+            except CommandError as error:
+                if (interactive and sys.stdin.isatty() and "VAULT_TOKEN" not in env
+                        and self._offer_vault_login(error, env)):
+                    interactive = False  # The token helper has been updated; retry only once.
+                    continue
+                raise Error(
+                    "Vault could not read the configured secret. You may not be logged in, "
+                    "your token may have expired, or your token may lack read permission. "
+                    "Response contents withheld because they may contain credentials.\n"
+                    "Log in to the same Vault server configured for this environment:\n"
+                    f"  export VAULT_ADDR={shlex.quote(c['address'])}\n"
+                    "If VAULT_TOKEN contains an expired token, unset VAULT_TOKEN first; "
+                    "it overrides the CLI's saved login.\n"
+                    "For a server with approved OIDC/browser login:\n"
+                    "  vault login -no-print -method=oidc\n"
+                    "Use your administrator's auth mount/role if different (for example "
+                    "-path=<approved-auth-mount> role=<approved-role>); OIDC is not assumed "
+                    "to be enabled on every Vault server.\n"
+                    "For an existing approved token instead:\n"
+                    "  vault login -no-print\n"
+                    "Enter the token at the hidden prompt, never as a command argument. "
+                    "Login saves it in the Vault CLI token helper, not the deployment config.\n"
+                    "Verify the login without displaying its token:\n"
+                    "  vault token lookup -format=json >/dev/null\n"
+                    "Then retry make ephemeral-env; no reset is needed for this failure. "
+                    "If login succeeds but the read still fails, check policy access to vault.path "
+                    "(including /data/ for KV v2), server connectivity and CA trust. "
+                    "Do not paste token/secret responses into chat or logs.\n"
+                    "See docs/runbooks/ephemeral-development-environment.md#log-in-to-vault."
+                ) from None
         if not isinstance(data, dict):
             raise Error("Vault read returned an unexpected response shape; expected a secret object. "
                         "Check vault.address and vault.path. Response contents withheld.")

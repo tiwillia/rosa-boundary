@@ -5,7 +5,7 @@ import re
 import uuid
 
 from .common import Error, canonical, digest
-from .runtime import CommandError
+from .runtime import CommandError, operation_step
 from .snapshot import tree_manifest
 
 
@@ -17,6 +17,8 @@ class Artifacts:
         for component in ("boundary", "ta"):
             if component in self.meta["images"]:
                 continue
+            name = "Boundary" if component == "boundary" else "Trusted Actions"
+            build_label = f"Building the {name} image (amd64)"
             repository = f"eph-{self.name}/{component}"
             if component in self.meta.get("repositories", {}):
                 response = self.aws("ecr", "describe-repositories", "--repository-names", repository)
@@ -59,51 +61,56 @@ class Artifacts:
                 tag = self.meta["source"]["fingerprint"][:24] + "-" + uuid.uuid4().hex[:12]
                 image = f"{uri}:{tag}"
                 self.check_work()
-                if component == "boundary":
-                    github = {key: os.environ[key] for key in (
-                        "GITHUB_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PEM", "GITHUB_APP_INSTALL_ID"
-                    ) if os.environ.get(key)}
-                    source = self.meta["source"]
-                    revision = source["commit"]
-                    if source["selection"] == "working-tree":
-                        # Match the image/RTA version contract. Exact snapshot
-                        # provenance is separately pinned by fingerprint/digest.
-                        revision += "-dirty"
-                    self.runner.run(["make", "build-amd64", f"IMAGE_NAME={uri}",
-                                     f"TAG={tag}", f"RTA_COMMIT={revision}"],
-                                    cwd=self.work, build=True, log=True, extra_env=github)
-                else:
-                    self.runner.run(["make", "build-amd64", f"IMAGE_NAME={uri}", f"TAG={tag}"],
-                                    cwd=self.work / "components/trusted-actions", build=True, log=True)
-                local_image = image + "-amd64"
-                self.check_work()
-                inspection = self.runner.json(["podman", "image", "inspect", local_image],
-                                              label="podman image inspect", build=True)
-                if inspection[0].get("Architecture") != "amd64":
-                    raise Error("Built image architecture is not amd64")
-                digest_file = self.source.parent / f"{component}.{tag}.push-digest"
-                self.meta.setdefault("pending_publications", {})[component] = {
-                    "repository": repository, "tag": tag, "generation": self.generation,
-                    "local_id": inspection[0]["Id"], "source": self.meta["source"]["fingerprint"],
-                    "digest_file": str(digest_file), "uri": uri,
-                }
-                self.save()
-                self.runner.run(["podman", "push", "--authfile", str(authfile),
-                                 "--digestfile", str(digest_file),
-                                 local_image, f"docker://{image}"], build=True)
-                details = self.aws("ecr", "describe-images", "--repository-name", repository,
-                                   "--image-ids", f"imageTag={tag}")
-                sha = details["imageDetails"][0]["imageDigest"]
-                if not re.fullmatch(r"sha256:[a-f0-9]{64}", sha):
-                    raise Error("ECR returned an invalid image digest")
-                if digest_file.read_text().strip() != sha:
-                    raise Error("Published ECR digest differs from podman's pushed manifest")
-                self.meta["images"][component] = {
-                    "uri": f"{uri}@{sha}", "local_id": inspection[0]["Id"],
-                    "architecture": "amd64", "source": self.meta["source"]["fingerprint"],
-                }
-                self.meta["pending_publications"].pop(component)
-                self.save()
+                with operation_step(f"Build the {name} image (amd64)"):
+                    if component == "boundary":
+                        github = {key: os.environ[key] for key in (
+                            "GITHUB_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PEM", "GITHUB_APP_INSTALL_ID"
+                        ) if os.environ.get(key)}
+                        source = self.meta["source"]
+                        revision = source["commit"]
+                        if source["selection"] == "working-tree":
+                            # Match the image/RTA version contract. Exact snapshot
+                            # provenance is separately pinned by fingerprint/digest.
+                            revision += "-dirty"
+                        self.runner.run(["make", "build-amd64", f"IMAGE_NAME={uri}",
+                                         f"TAG={tag}", f"RTA_COMMIT={revision}"],
+                                        cwd=self.work, build=True, log=True, extra_env=github,
+                                        progress_label=build_label)
+                    else:
+                        self.runner.run(["make", "build-amd64", f"IMAGE_NAME={uri}", f"TAG={tag}"],
+                                        cwd=self.work / "components/trusted-actions", build=True, log=True,
+                                        progress_label=build_label)
+                    local_image = image + "-amd64"
+                    self.check_work()
+                    inspection = self.runner.json(["podman", "image", "inspect", local_image],
+                                                  label="podman image inspect", build=True)
+                    if inspection[0].get("Architecture") != "amd64":
+                        raise Error("Built image architecture is not amd64")
+                with operation_step(f"Push the {name} image to ECR"):
+                    digest_file = self.source.parent / f"{component}.{tag}.push-digest"
+                    self.meta.setdefault("pending_publications", {})[component] = {
+                        "repository": repository, "tag": tag, "generation": self.generation,
+                        "local_id": inspection[0]["Id"], "source": self.meta["source"]["fingerprint"],
+                        "digest_file": str(digest_file), "uri": uri,
+                    }
+                    self.save()
+                    self.runner.run(["podman", "push", "--authfile", str(authfile),
+                                     "--digestfile", str(digest_file),
+                                     local_image, f"docker://{image}"], build=True,
+                                    progress_label=f"Pushing the {name} image")
+                    details = self.aws("ecr", "describe-images", "--repository-name", repository,
+                                       "--image-ids", f"imageTag={tag}")
+                    sha = details["imageDetails"][0]["imageDigest"]
+                    if not re.fullmatch(r"sha256:[a-f0-9]{64}", sha):
+                        raise Error("ECR returned an invalid image digest")
+                    if digest_file.read_text().strip() != sha:
+                        raise Error("Published ECR digest differs from podman's pushed manifest")
+                    self.meta["images"][component] = {
+                        "uri": f"{uri}@{sha}", "local_id": inspection[0]["Id"],
+                        "architecture": "amd64", "source": self.meta["source"]["fingerprint"],
+                    }
+                    self.meta["pending_publications"].pop(component)
+                    self.save()
             finally:
                 authfile.unlink(missing_ok=True)
 
@@ -119,6 +126,7 @@ class Artifacts:
         try:
             self.runner.run(["make", "build-lambda", "ENV_FILE=/dev/null"],
                             cwd=self.root("boundary-regional"), build=True, log=True,
+                            progress_label="Building the Boundary Lambda package",
                             extra_env={"KEYCLOAK_ISSUER_URL": self.config["keycloak"]["issuer_url"],
                                        "STAGE_KEYCLOAK_ISSUER_URL": "",
                                        "STAGE_OIDC_CLIENT_ID": "",

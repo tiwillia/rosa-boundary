@@ -2,7 +2,9 @@
 
 import copy
 import base64
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -1449,6 +1451,54 @@ class TransportTests(Fixture):
 
 
 class LifecycleTests(Fixture):
+    def test_cli_build_failure_blocks_deploy_before_vault_publication_and_apply(self):
+        self.fake_source()
+        env = self.env()
+        env.create()
+        for method in ("require_tools", "guard_account", "preflight", "approve",
+                       "vault_credentials", "publish_images", "plan_apply"):
+            setattr(env, method, Mock())
+        env.build_profile_cli = Mock(side_effect=eph.Error("incompatible Go"))
+        with self.assertRaisesRegex(eph.Error, "before image publication or Terraform apply"):
+            env.deploy()
+        env.vault_credentials.assert_not_called()
+        env.publish_images.assert_not_called()
+        env.plan_apply.assert_not_called()
+
+    def test_finalize_requires_completed_checkpoint_and_only_finishes_profile_and_readiness(self):
+        self.fake_source()
+        env = self.env()
+        env.create()
+        for record in env.meta["roots"].values():
+            record.update(touched=True, destroyed=False, generation=env.generation)
+        env.meta.update(status="deploying", outputs_generation=env.generation, secret_version_id="written")
+        env.guard_account = Mock()
+        env.write_connection = Mock(side_effect=eph.Error("local profile failed"))
+        env.verify_deployment = Mock()
+        env.vault_credentials = Mock()
+        env.publish_images = Mock()
+        env.plan_apply = Mock()
+        root = env.meta["roots"]["boundary-regional"]
+        root["pending_plan"] = "interrupted"
+        env.save()
+        with self.assertRaisesRegex(eph.Error, "boundary-regional has no completed apply"):
+            env.finalize()
+        env.guard_account.assert_not_called()
+        env.write_connection.assert_not_called()
+        env.meta["roots"]["boundary-regional"].pop("pending_plan")
+        env.save()
+        with self.assertRaisesRegex(eph.Error, "make ephemeral-env-finalize"):
+            env.finalize()
+        self.assertEqual(env.meta["status"], "deploying")
+        env.verify_deployment.assert_not_called()
+        env.write_connection.side_effect = None
+        env.finalize()
+        env.verify_deployment.assert_called_once_with()
+        self.assertEqual(env.meta["status"], "deployed")
+        env.vault_credentials.assert_not_called()
+        env.publish_images.assert_not_called()
+        env.plan_apply.assert_not_called()
+
     def test_deploy_dependency_order_and_secret_before_ta_regional(self):
         self.fake_source()
         env = self.env()
@@ -1479,13 +1529,25 @@ class LifecycleTests(Fixture):
         env.put_credentials = Mock(side_effect=lambda *a: events.append("secret-value"))
         env.runner = Mock(env={})
         env.write_cli_profile = Mock(return_value=self.base / "config/rosa-boundary/config.yaml")
-        env.deploy(yes=True, account=self.config["account_id"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            env.deploy(yes=True, account=self.config["account_id"])
+        env.vault_credentials.assert_called_once_with(interactive=False)
+        banners = [line.strip() for line in output.getvalue().splitlines()
+                   if line.startswith(("  STARTING:", "  COMPLETE:"))]
+        steps = ["Build the local Boundary CLI profile helper", "Read Trusted Actions credentials from Vault",
+                 "Apply Terraform stack: boundary-account", "Apply Terraform stack: boundary-network",
+                 "Apply Terraform stack: ta-global", "Populate Trusted Actions credentials in AWS Secrets Manager",
+                 "Apply Terraform stack: ta-regional", "Prepare the Boundary Lambda package",
+                 "Apply Terraform stack: boundary-regional", "Register the local Boundary CLI profile",
+                 "Verify deployment readiness"]
+        self.assertEqual(banners, [f"{status}: {step}" for step in steps for status in ("STARTING", "COMPLETE")])
         self.assertEqual(events, ["boundary-account", "boundary-network",
                                   "ta-global", "secret-value", "ta-regional", "boundary-regional"])
         env.put_credentials.assert_called_once_with("arn:owned", self.credentials)
         self.assertEqual(env.meta["status"], "deployed")
-        env.runner.run.assert_called_once()
-        self.assertIn("build-lambda", env.runner.run.call_args.args[0])
+        self.assertEqual([call.args[0][1] for call in env.runner.run.call_args_list],
+                         ["build-cli", "build-lambda"])
         self.assertEqual(env.meta["connection"]["trusted_actions_url"], "https://ta.example.org")
         profile = env.write_cli_profile.call_args.args[0]
         self.assertEqual(profile["keycloak_realm"], "dev")
@@ -1506,7 +1568,15 @@ class LifecycleTests(Fixture):
         env.state_check = Mock()
         env.ensure_quiescent = Mock()
         env.plan_apply = Mock()
-        env.destroy(yes=True, account=self.config["account_id"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            env.destroy(yes=True, account=self.config["account_id"])
+        banners = [line.strip() for line in output.getvalue().splitlines()
+                   if line.startswith(("  STARTING:", "  COMPLETE:"))]
+        steps = ["Clean up Boundary sessions and investigation resources",
+                 "Clean up owned Bedrock logging and payloads",
+                 *(f"Destroy Terraform stack: {key}" for key in reversed(eph.ROOTS))]
+        self.assertEqual(banners, [f"{status}: {step}" for step in steps for status in ("STARTING", "COMPLETE")])
         self.assertEqual([call.args[0] for call in env.plan_apply.call_args_list],
                          list(reversed(eph.ROOTS)))
         self.assertTrue(all(call.kwargs["destroy"] for call in env.plan_apply.call_args_list))
