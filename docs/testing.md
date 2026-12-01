@@ -10,7 +10,7 @@ provided by mise, not additional installs required on top of that setup.
 | Suite | Framework | Scope |
 |-------|-----------|-------|
 | Go unit tests | `go test` | CLI commands, Lambda client, config derivation |
-| Lambda unit tests | pytest / unittest | `create-investigation`, `reap-tasks`, and `reap-investigations` Lambdas |
+| Lambda unit tests | pytest / unittest | Investigation creation, reapers, and the [mock PagerDuty PoC](../deploy/pagerduty-poc/README.md) |
 | LocalStack integration | pytest | AWS service interactions end-to-end |
 | Linting | shellcheck, golangci-lint, staticcheck | Code quality and static analysis |
 | Pre-commit | pre-commit hooks | Formatting, YAML, merge conflicts |
@@ -31,7 +31,7 @@ It exits nonzero if any gate fails or a required dependency is missing.
 
 Coverage includes:
 
-- Go tests/coverage; all three Lambda suites and create-investigation coverage;
+- Go tests/coverage; all Lambda suites and create-investigation coverage;
   build-helper tests; every Bats suite, including socket-discovery regressions.
 - `tests/unit/` (including the test-all runner tests) and offline live-verification
   tooling tests. These tooling tests do not run live AWS verification.
