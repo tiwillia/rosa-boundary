@@ -12,6 +12,8 @@ class Recovery:
     def recover(self, yes=False, account=None):
         """Reconcile journaled operations; neither rollback nor finish deployment."""
         self.load()
+        if self.meta["status"] == "destroyed":
+            raise Error("No recovery needed for a destroyed environment")
         self.guard_account(account, yes)
         for key, record in self.meta["roots"].items():
             state_path = self.home / f"{key}.tfstate"

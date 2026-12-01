@@ -201,7 +201,7 @@ class CLIApprovalTests(ApprovalFixture):
         plans = [f"Apply reviewed plan for {root}" for root in eph.ROOTS]
         publications = ["Publish owned ECR boundary image", "Publish owned ECR ta image"]
         completed = []
-        env.refresh_source.side_effect = lambda commit, yes, account: self.approval_steps(
+        env.refresh_source.side_effect = lambda commit, yes, account, *, config_path: self.approval_steps(
             "deploy", [refresh], completed, yes)
         env.deploy.side_effect = lambda yes, account: self.approval_steps(
             "deploy", publications + plans, completed, yes)
@@ -253,7 +253,7 @@ class CLIApprovalTests(ApprovalFixture):
         env = self.environment
         (env.home / "environment.json").write_text("{}")
         completed = []
-        env.refresh_source.side_effect = lambda commit, yes, account: self.approval_steps(
+        env.refresh_source.side_effect = lambda commit, yes, account, *, config_path: self.approval_steps(
             "deploy", ["Approve source refresh"], completed, yes)
         env.deploy.side_effect = lambda yes, account: self.approval_steps(
             "deploy", ["Apply subsequent plan"], completed, yes)

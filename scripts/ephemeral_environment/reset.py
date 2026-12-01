@@ -1,4 +1,4 @@
-"""Local-only reset of records that provably never reached cloud mutation."""
+"""Local-only archival of unused or fully destroyed records."""
 
 import json
 import os
@@ -9,6 +9,33 @@ from .common import Error, ROOTS, SCHEMA, canonical, digest, private_directory, 
 
 
 class Reset:
+    def archive_destroyed(self):
+        """Verify cleanup evidence from the loaded record before retiring it."""
+        roots = self.meta["roots"]
+        refusal = "Cannot reuse name: incomplete destruction evidence. Preserve the local record."
+        config = self.home / "config.json"
+        if (self.meta["status"] != "destroyed" or set(roots) != set(ROOTS)
+                or (self.home / "environment.json").is_symlink()
+                or config.is_symlink() or not config.is_file()
+                or digest(canonical(json.loads(config.read_bytes()))) != self.meta["config_hash"]
+                or any(self.meta.get(key) for key in (
+                    "pending_ecr", "pending_publications", "pending_ecr_deletions"))
+                or set(self.meta.get("repositories", {}).values())
+                != set(self.meta.get("deleted_repositories", []))
+                or any(self.home.rglob("*.lock.info"))):
+            raise Error(refusal)
+        for key, record in roots.items():
+            if (not record.get("state_hash")
+                    or (record.get("touched", True) and not record.get("destroyed"))
+                    or any(field in record for field in (
+                        "pending_plan", "pending_generation", "pending_addresses"))):
+                raise Error(refusal)
+            self.state_check(key)
+            state = json.loads((self.home / f"{key}.tfstate").read_bytes())
+            if state.get("resources") != [] or state.get("outputs") != {}:
+                raise Error(refusal)
+        self._archive_record("archive-destroyed-local-record")
+
     def reset(self, yes=False):
         """Archive an unused record under the existing environment lock.
 
@@ -97,13 +124,22 @@ class Reset:
         )
         if verify() != checkpoint:
             raise Error("Reset refused: local evidence changed during approval; retry after investigation")
+        archive = self._archive_record("archive-unused-local-record")
+        return {
+            "name": self.name, "status": "reset", "archive": str(archive),
+            "aws_operations": "none", "next_step": "make ephemeral-env",
+        }
+
+    def _archive_record(self, operation):
+        if self.runner.lock_fd is None:
+            raise Error("Archiving requires the environment lock")
         archives = self.home.parent / ".reset-archives"
         private_directory(archives)
         archive = archives / f"{self.name}-{uuid.uuid4().hex}"
         archive.mkdir(mode=0o700)
         write_json(archive / "reset.json", {
             "name": self.name, "original_home": str(self.home),
-            "operation": "archive-unused-local-record", "aws_operations": "none",
+            "operation": operation, "aws_operations": "none",
         })
         # Metadata moves last. An interrupted archive leaves the active record
         # present and fail-closed on missing inputs, rather than permitting deploy.
@@ -117,7 +153,4 @@ class Reset:
         )
         for path in entries:
             os.rename(path, record_directory / path.name)
-        return {
-            "name": self.name, "status": "reset", "archive": str(archive),
-            "aws_operations": "none", "next_step": "make ephemeral-env",
-        }
+        return archive

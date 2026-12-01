@@ -66,6 +66,90 @@ class ResetTests(Fixture):
         self.reset(env)
         self.assertEqual(self.reset(env)["status"], "absent")
 
+    def destroyed(self):
+        env = self.env()
+        env.create()
+        env.meta.update(status="destroyed", repositories={"boundary": "eph-example/boundary"},
+                        deleted_repositories=["eph-example/boundary"])
+        env.meta["roots"]["boundary-account"].update(touched=True, destroyed=True)
+        env.save()
+        env.aws = Mock(side_effect=AssertionError("Archival must not call AWS"))
+        return env
+
+    def test_cli_deploy_reuses_destroyed_name_with_fresh_owner_and_states(self):
+        env = self.destroyed()
+        original = copy.deepcopy(env.meta)
+        metadata = (env.home / "environment.json").read_bytes()
+        (self.repo / "tracked").write_text("replacement")
+        with env.locked():
+            lock_inode = (env.home / "lock").stat().st_ino
+
+        with patch.object(cli, "Environment", return_value=env), \
+                patch.object(cli, "load_config", return_value=env.config), \
+                patch.object(cli.os, "umask"), patch.object(env, "deploy") as deploy, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([
+                "deploy", "--config", str(self.config_file()), "--name", env.name,
+            ]), 0)
+        deploy.assert_called_once_with(False, None)
+        env.load()
+        self.assertEqual(env.meta["status"], "created")
+        self.assertNotEqual(env.meta["owner"], original["owner"])
+        self.assertEqual((env.source / "tracked").read_text(), "replacement")
+        self.assertEqual((env.home / "lock").stat().st_ino, lock_inode)
+        self.assertNotIn("repositories", env.meta)
+        archive, = (env.home.parent / ".reset-archives").iterdir()
+        record = archive / "record"
+        self.assertEqual((record / "environment.json").read_bytes(), metadata)
+        self.assertEqual((record / "source" / "tracked").read_text(), "original")
+        for key in eph.ROOTS:
+            self.assertNotEqual(env.meta["roots"][key]["lineage"], original["roots"][key]["lineage"])
+            self.assertFalse(env.meta["roots"][key]["touched"])
+            self.assertTrue((record / f"{key}.tfstate").is_file())
+        env.aws.assert_not_called()
+
+    def test_destroyed_name_with_incomplete_cleanup_cannot_be_reused(self):
+        env = self.destroyed()
+        original = copy.deepcopy(env.meta)
+        root = "boundary-account"
+        state_path = env.home / f"{root}.tfstate"
+        state_bytes = state_path.read_bytes()
+        for case in ("root not destroyed", "terraform journal", "ECR journal",
+                     "ECR not deleted", "nonempty state", "state hash mismatch"):
+            with self.subTest(case=case):
+                env.meta = copy.deepcopy(original)
+                state_path.write_bytes(state_bytes)
+                if case == "root not destroyed":
+                    env.meta["roots"][root]["destroyed"] = False
+                elif case == "terraform journal":
+                    env.meta["roots"][root]["pending_plan"] = "plan"
+                elif case == "ECR journal":
+                    env.meta["pending_ecr_deletions"] = {"boundary": {}}
+                elif case == "ECR not deleted":
+                    env.meta["deleted_repositories"] = []
+                elif case == "nonempty state":
+                    state = json.loads(state_bytes)
+                    state["resources"] = [{"type": "aws_s3_bucket"}]
+                    eph.write_json(state_path, state)
+                    env.meta["roots"][root]["state_hash"] = eph.digest(state_path.read_bytes())
+                else:
+                    state_path.write_bytes(state_bytes + b"\n")
+                env.save()
+                with env.locked(), self.assertRaisesRegex(
+                    eph.Error, "incomplete destruction evidence|state ownership/hash mismatch",
+                ):
+                    env.refresh_source()
+                self.assertTrue((env.home / "environment.json").is_file())
+                self.assertFalse((env.home.parent / ".reset-archives").exists())
+        env.aws.assert_not_called()
+
+    def test_recover_leaves_destroyed_record_unchanged(self):
+        env = self.destroyed()
+        with env.locked(), self.assertRaisesRegex(eph.Error, "No recovery needed"):
+            env.recover()
+        self.assertEqual(env.load()["status"], "destroyed")
+        env.aws.assert_not_called()
+
     def test_prepared_or_refreshed_unused_record_can_reset(self):
         self.fake_source()
         env = self.env()

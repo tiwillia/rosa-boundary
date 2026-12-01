@@ -173,11 +173,16 @@ class Environment(Workspace, Terraform, Cloud, Artifacts, Readiness, Recovery, R
             temporary.symlink_to(Path("generations") / self.meta["active_generation"] / name)
             os.replace(temporary, path)
 
-    def refresh_source(self, revision=None, yes=False, account=None):
-        """Select today's bytes or an explicit commit, preserving all owned state."""
+    def refresh_source(self, revision=None, yes=False, account=None, *, config_path=None):
+        """Select source for deploy, preserving active state or archiving a destroyed record."""
         self.load()
         if self.meta["status"] == "destroyed":
-            raise Error("Destroyed environment names cannot be reused")
+            if config_path and config_path.expanduser().resolve().is_relative_to(self.home.resolve()):
+                raise Error("Redeploy config must live outside the environment directory; "
+                            "use your private ephemeral-dev.json, not the saved local copy")
+            self.archive_destroyed()
+            self.create(revision)
+            return
         generation = uuid.uuid4().hex
         directory = self.home / "generations" / generation
         directory.mkdir(mode=0o700)
@@ -221,7 +226,7 @@ class Environment(Workspace, Terraform, Cloud, Artifacts, Readiness, Recovery, R
     def deploy(self, yes=False, account=None):
         self.load()
         if self.meta["status"] == "destroyed":
-            raise Error("Destroyed environment names cannot be reused")
+            raise Error("Start a fresh deployment with make ephemeral-env to reuse this name")
         self.check_capabilities()
         self.require_tools()
         self.prepare()

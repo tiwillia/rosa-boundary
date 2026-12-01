@@ -49,7 +49,7 @@ def main(argv=None):
                 if not (env.home / "environment.json").exists():
                     env.create(args.commit)
                 else:
-                    env.refresh_source(args.commit, args.yes, args.account_id)
+                    env.refresh_source(args.commit, args.yes, args.account_id, config_path=args.config)
                 env.deploy(args.yes, args.account_id)
             elif args.action == "finalize":
                 env.finalize(args.yes, args.account_id)

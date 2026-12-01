@@ -374,10 +374,13 @@ make ephemeral-env
 ```
 
 Optionally set `EPHEMERAL_CONFIG` for a different private JSON path, or
-`EPHEMERAL_NAME=timdev` for a different deployment name. The name identifies one
-deployment and scopes its AWS resource names and private state directory.
-Reuse it for redeploy, status and destroy; choose a different name for a separate
-environment. Names must be 1–18 lowercase letters/digits/hyphens, starting with
+`EPHEMERAL_NAME=timdev` for a different deployment name. The name scopes AWS
+resource names and the private state directory. Use the same name for redeploy,
+status and destroy; choose a different name for a separate environment.
+After a completed destroy, the same deploy command starts a fresh environment
+with the same configuration (see [Destroy](#destroy-and-account-for-retained-resources)).
+Names must be 1–18
+lowercase letters/digits/hyphens, starting with
 a letter; generated S3 bucket names may impose a shorter regional limit.
 Account names are not silently normalized or truncated: if yours fails these
 limits, supply an explicit valid name. If account lookup fails, an explicit
@@ -669,8 +672,14 @@ Destruction still refuses unresolved interrupted ECR journals. Resolve the
 recorded interruption first. Each root is destroyed using its own applied source
 generation, so a partially deployed newer
 generation must not make cleanup use the wrong Terraform source. Destroy retains
-the private states, generation history and ownership metadata for evidence;
-`destroyed` is not proof of an empty AWS account, and that name is not reusable.
+the private states, generation history and ownership metadata for evidence.
+The next `make ephemeral-env` for that name verifies the local destruction record,
+moves it to `<state_dir>/.reset-archives/<name>-<unique-id>/record/`, and starts
+with a new owner and empty Terraform states. Use your original config file
+outside the environment directory, not the saved copy inside it. This verifies
+recorded cleanup, not an empty AWS account: normal AWS preflight, ownership
+checks and deployment approval still apply, and leftover resources can block
+deployment. An incomplete or interrupted destroy cannot be archived this way.
 
 The **dev-only** `ephemeral_environment = true` mode permits removal of owned
 Boundary audit/content and TA bucket data. Boundary uses one-day container-log
