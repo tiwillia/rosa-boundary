@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Post-investigation KB v1: shared HTTP and MCP payloads",
+  "$defs": {
+    "Text": {"type":"string","pattern":"\\S"},
+    "Id": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"},
+    "Revision": {"type":"integer","minimum":1},
+    "Texts": {"type":"array","minItems":1,"items":{"$ref":"#/$defs/Text"}},
+    "Evidence": {"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["locator","position"],"properties":{"locator":{"$ref":"#/$defs/Text"},"position":{"$ref":"#/$defs/Text"}}}},
+    "Solution": {"type":"object","additionalProperties":false,"required":["title","service","rootCause","symptoms","resolutionSteps","labels","referenceLinks","evidenceRefs"],"properties":{"title":{"$ref":"#/$defs/Text"},"service":{"$ref":"#/$defs/Text"},"rootCause":{"$ref":"#/$defs/Text"},"symptoms":{"$ref":"#/$defs/Texts"},"resolutionSteps":{"$ref":"#/$defs/Texts"},"labels":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/Text"}},"referenceLinks":{"type":"array","items":{"type":"string","format":"uri","pattern":"^https://"}},"evidenceRefs":{"$ref":"#/$defs/Evidence"}}},
+    "Publish": {"type":"object","additionalProperties":false,"required":["solution","reason"],"properties":{"solution":{"$ref":"#/$defs/Solution"},"reason":{"$ref":"#/$defs/Text"}}},
+    "Archive": {"type":"object","additionalProperties":false,"required":["reason"],"properties":{"reason":{"$ref":"#/$defs/Text"},"evidenceRefs":{"$ref":"#/$defs/Evidence"}}},
+    "AgentArchive": {"allOf":[{"$ref":"#/$defs/Archive"},{"required":["evidenceRefs"]}]},
+    "Match": {"type":"object","additionalProperties":false,"required":["solutionId","revision","rationale","evidenceRefs"],"properties":{"solutionId":{"$ref":"#/$defs/Id"},"revision":{"$ref":"#/$defs/Revision"},"rationale":{"$ref":"#/$defs/Text"},"evidenceRefs":{"$ref":"#/$defs/Evidence"}}},
+    "Entry": {"type":"object","additionalProperties":false,"required":["kind","actor","description","outcome","evidenceRefs"],"properties":{"kind":{"enum":["finding","suggested_action","actual_action"]},"actor":{"enum":["ai","sre","unknown"]},"description":{"$ref":"#/$defs/Text"},"outcome":{"enum":["worked","failed","unknown","not_applicable"]},"evidenceRefs":{"$ref":"#/$defs/Evidence"},"observedAt":{"type":"string","format":"date-time"},"relatedOrdinal":{"type":"integer","minimum":0,"maximum":38}},"if":{"properties":{"kind":{"enum":["finding","suggested_action"]}}},"then":{"properties":{"outcome":{"const":"not_applicable"}}},"else":{"properties":{"outcome":{"enum":["worked","failed","unknown"]}}}},
+    "Analysis": {"type":"object","additionalProperties":false,"required":["investigationId","analysisId","pagerDutyRef","summary","evidenceRefs","conclusion","entries"],"properties":{"investigationId":{"$ref":"#/$defs/Id"},"analysisId":{"$ref":"#/$defs/Id"},"pagerDutyRef":{"type":"string","pattern":"^https://"},"summary":{"$ref":"#/$defs/Text"},"evidenceRefs":{"$ref":"#/$defs/Evidence"},"conclusion":{"enum":["confirmed","no_confirmed_match"]},"entries":{"type":"array","maxItems":40,"items":{"$ref":"#/$defs/Entry"}},"match":{"$ref":"#/$defs/Match"}},"if":{"properties":{"conclusion":{"const":"confirmed"}}},"then":{"required":["match"]},"else":{"not":{"required":["match"]}}},
+    "SolutionResult": {"type":"object","additionalProperties":false,"required":["id","revision","status","solution"],"properties":{"id":{"$ref":"#/$defs/Id"},"revision":{"$ref":"#/$defs/Revision"},"status":{"enum":["active","archived"]},"solution":{"$ref":"#/$defs/Solution"}}},
+    "RecordedAnalysis": {"type":"object","additionalProperties":false,"required":["incidentId","investigationId","analysisId"],"properties":{"incidentId":{"$ref":"#/$defs/Id"},"investigationId":{"$ref":"#/$defs/Id"},"analysisId":{"$ref":"#/$defs/Id"}}},
+    "Error": {"type":"object","additionalProperties":false,"required":["code","message","requestId"],"properties":{"code":{"$ref":"#/$defs/Text"},"message":{"$ref":"#/$defs/Text"},"requestId":{"$ref":"#/$defs/Id"}}}
+  }
+}

@@ -1,0 +1,18 @@
+name: Post-investigation agent tests
+on:
+  pull_request:
+    paths:
+      - components/post-investigation-analysis/**
+      - .github/workflows/post-investigation-analysis.yml
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install uv==0.13.14
+      - run: make -C components/post-investigation-analysis test
