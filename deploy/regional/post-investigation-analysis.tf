@@ -5,15 +5,11 @@ locals {
   analysis_name         = "${var.project}-${var.stage}-pia"
   analysis_runtime_name = replace("${var.project}_${var.stage}_analysis", "-", "_")
   analysis_functions    = local.analysis_ready ? toset(["discovery", "worker"]) : toset([])
-  analysis_kb_region    = try(local.analysis_kb_stage.region, "")
-  analysis_env = local.analysis_ready ? {
+  analysis_env = {
     AUDIT_BUCKET = aws_s3_bucket.audit.bucket
     DEPLOYMENT   = aws_ecs_cluster.main.name
-    REPORT_ONLY  = tostring(local.analysis.report_only)
-    KB_REGION    = local.analysis_kb_region
-    KB_URL       = local.analysis.kb_url
-  } : {}
-  analysis_source = "${path.module}/../../components/post-investigation-analysis/lambda_src"
+  }
+  analysis_source = "${path.module}/../../components/post-investigation-analysis"
 }
 
 data "aws_iam_role" "analysis" {
@@ -136,16 +132,16 @@ data "archive_file" "analysis" {
   output_path = "${path.module}/.terraform/analysis.zip"
   # Only application modules, never __pycache__, fixtures or local build products.
   dynamic "source" {
-    for_each = fileset(local.analysis_source, "*.py")
+    for_each = fileset(local.analysis_source, "{lambda,shared}/*.py")
     content {
-      filename = source.value
+      filename = basename(source.value)
       content  = file("${local.analysis_source}/${source.value}")
     }
   }
   lifecycle {
     precondition {
-      condition     = alltrue([for h in local.analysis_functions : fileexists("${local.analysis_source}/${h}.py")])
-      error_message = "Both discovery.py and worker.py must ship in the Terraform working directory."
+      condition     = alltrue([for path in ["lambda/discovery.py", "lambda/worker.py", "shared/jobs.py"] : fileexists("${local.analysis_source}/${path}")])
+      error_message = "Both analysis handlers and the shared jobs module must ship in the Terraform working directory."
     }
   }
 }

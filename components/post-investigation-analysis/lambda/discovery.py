@@ -5,7 +5,6 @@ import re
 import boto3
 from botocore.config import Config
 
-import completion
 import jobs
 
 CURSOR = '_boundary-analysis/cursor.json'
@@ -13,13 +12,12 @@ PAGE_SIZE = 32
 
 
 def handler(event, context):
-    client = completion.ledger()
     config = Config(connect_timeout=3, read_timeout=8, retries={'total_max_attempts': 2})
     s3 = boto3.client('s3', config=config)
     sqs = boto3.client('sqs', config=config)
     bucket, queue = os.environ['AUDIT_BUCKET'], os.environ['JOB_QUEUE_URL']
     after = ''
-    if completion.object_exists(s3, bucket, CURSOR):
+    if jobs.object_exists(s3, bucket, CURSOR):
         after = jobs.document(s3, bucket, CURSOR)['after']
         if not isinstance(after, str) or (after and not after.startswith(jobs.STATUS)):
             raise ValueError('invalid discovery cursor')
@@ -38,7 +36,7 @@ def handler(event, context):
             except jobs.Ineligible:
                 skipped += 1
             else:
-                if not completion.completed(client, s3, bucket, job):
+                if jobs.read_report(s3, bucket, job) is None:
                     response = sqs.send_message(QueueUrl=queue, MessageBody=jobs.canonical(job).decode())
                     if not response.get('MessageId') or response['ResponseMetadata']['HTTPStatusCode'] != 200:
                         raise RuntimeError('queue did not confirm dispatch')

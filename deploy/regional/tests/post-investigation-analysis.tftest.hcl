@@ -99,10 +99,10 @@ run "bootstrap" {
     error_message = "Bootstrap only the image repo, no runtime or workload roles."
   }
 }
-run "reject_publish_without_external_kb" {
+run "reject_unpinned_runtime" {
   command = plan
   plan_options { target = [aws_ecr_repository.analysis] }
-  variables { post_investigation_analysis = { report_only = false } }
+  variables { post_investigation_analysis = { runtime_version = "LATEST" } }
   expect_failures = [var.post_investigation_analysis]
 }
 run "manual_report" {
@@ -116,11 +116,15 @@ run "manual_report" {
   }
   assert {
     condition = aws_lambda_event_source_mapping.analysis[0].enabled == false && aws_scheduler_schedule.analysis[0].state == "DISABLED" && (
-      aws_bedrockagentcore_agent_runtime.analysis[0].environment_variables["REPORT_ONLY"] == "true" && aws_bedrockagentcore_agent_runtime.analysis[0].network_configuration[0].network_mode == "VPC" &&
+      aws_bedrockagentcore_agent_runtime.analysis[0].network_configuration[0].network_mode == "VPC" &&
       aws_bedrockagentcore_agent_runtime_endpoint.analysis[0].agent_runtime_version == "1" && aws_bedrockagentcore_agent_runtime.analysis[0].environment_variables["MODEL_ID"] == "us.anthropic.claude-haiku-5-5" &&
       !strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "execute-api") && alltrue([for k, fn in aws_lambda_function.analysis : fn.handler == "${k}.handler" && fn.source_code_hash == data.archive_file.analysis[0].output_base64sha256 && !strcontains(aws_iam_role_policy.analysis_lambda[k].policy, "execute-api")]) && length(aws_cloudwatch_metric_alarm.analysis_queue) == 2 && length(aws_cloudwatch_metric_alarm.analysis_missed_sweeps) == 0 && strcontains(aws_s3_bucket_policy.audit.policy, "ReserveAnalysisObjects")
     )
     error_message = "Manual report requires a pinned private runtime, real ZIPs, alarms, protected S3 outputs and no schedule, queue consumption or KB grants."
+  }
+  assert {
+    condition     = sort([for f in data.archive_file.analysis[0].source : f.filename]) == sort(["discovery.py", "jobs.py", "worker.py"])
+    error_message = "Package only the two handlers and shared jobs module at the ZIP root."
   }
   assert {
     condition     = alltrue([for p in aws_iam_role_policy.analysis_lambda : anytrue([for s in jsondecode(p.policy).Statement : s.Action == "s3:GetObject" && s.Resource == "${aws_s3_bucket.audit.arn}/_boundary-analysis/reports/*.json"])])
@@ -139,31 +143,36 @@ run "manual_report" {
   }
 
 }
-run "publish_to_exact_external_api" {
+run "scheduled_reports_pinned_version" {
   command = apply
   plan_options { target = [aws_lambda_event_source_mapping.analysis, aws_scheduler_schedule.analysis, aws_cloudwatch_metric_alarm.analysis_queue, aws_cloudwatch_metric_alarm.analysis_missed_sweeps, aws_iam_role_policy.analysis_lambda, aws_s3_bucket_policy.audit] }
   variables {
     post_investigation_analysis = {
       image_digest          = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       https_prefix_list_ids = ["pl-abcd1234"]
-      report_only           = false
       processing_enabled    = true
       pd_secret_arn         = "arn:aws:secretsmanager:us-east-1:123456789012:secret:analysis/incident-read-test01"
       runtime_version       = "3"
-      kb_url                = "https://abcdefghij.execute-api.us-west-2.amazonaws.com/prod/v1"
-      kb_stage_arn          = "arn:aws:execute-api:us-west-2:210987654321:abcdefghij/prod"
     }
   }
   assert {
-    condition = aws_lambda_event_source_mapping.analysis[0].enabled && aws_lambda_event_source_mapping.analysis[0].batch_size == 1 && aws_scheduler_schedule.analysis[0].state == "ENABLED" && length(aws_cloudwatch_metric_alarm.analysis_missed_sweeps) == 1 && (
-      aws_lambda_function.analysis["worker"].environment[0].variables["KB_REGION"] == "us-west-2" && aws_bedrockagentcore_agent_runtime_endpoint.analysis[0].agent_runtime_version == "3" &&
-      alltrue([for p in aws_iam_role_policy.analysis_lambda : !strcontains(p.policy, "/POST/") && strcontains(p.policy, "arn:aws:execute-api:us-west-2:210987654321:abcdefghij/prod/GET/v1/incidents/*/analyses/*")]) && strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "arn:aws:execute-api:us-west-2:210987654321:abcdefghij/prod/POST/v1/solutions") && !strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "dynamodb:")
+    condition = (
+      aws_lambda_event_source_mapping.analysis[0].enabled && aws_lambda_event_source_mapping.analysis[0].batch_size == 1 &&
+      aws_scheduler_schedule.analysis[0].state == "ENABLED" && length(aws_cloudwatch_metric_alarm.analysis_missed_sweeps) == 1 &&
+      aws_bedrockagentcore_agent_runtime_endpoint.analysis[0].agent_runtime_version == "3" &&
+      aws_lambda_function.analysis["worker"].environment[0].variables["RUNTIME_QUALIFIER"] == "reviewed"
     )
-    error_message = "External KB writes must belong only to the runtime and sign for the KB's region."
+    error_message = "Scheduled jobs must consume one message at a time and invoke the reviewed endpoint."
   }
   assert {
-    condition     = strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "arn:aws:execute-api:us-west-2:210987654321:abcdefghij/prod/GET/v1/solutions/*")
-    error_message = "Matching a search hit requires reading the exact solution."
+    condition = (
+      one([for s in jsondecode(aws_iam_role_policy.analysis_runtime[0].policy).Statement : s.Resource if s.Action == "secretsmanager:GetSecretValue"]) == var.post_investigation_analysis.pd_secret_arn &&
+      alltrue([for p in aws_iam_role_policy.analysis_lambda : !strcontains(p.policy, "secretsmanager:")]) &&
+      alltrue([for policy in concat([aws_iam_role_policy.analysis_runtime[0].policy], [for p in aws_iam_role_policy.analysis_lambda : p.policy]) :
+        !strcontains(policy, "execute-api:") && !strcontains(policy, "dynamodb:") && !strcontains(policy, "_boundary-analysis/checkpoints")
+      ])
+    )
+    error_message = "Only the runtime may read the incident secret; no job needs API Gateway, DynamoDB or checkpoints."
   }
 }
 run "reject_dispatch_without_pd_credential" {
@@ -187,20 +196,20 @@ run "automated_reports_without_any_kb" {
   } }
   assert {
     condition = aws_lambda_event_source_mapping.analysis[0].enabled && aws_scheduler_schedule.analysis[0].state == "ENABLED" && (
-      alltrue([for fn in aws_lambda_function.analysis : fn.environment[0].variables["REPORT_ONLY"] == "true" && fn.environment[0].variables["KB_URL"] == ""]) &&
+      keys(aws_bedrockagentcore_agent_runtime.analysis[0].environment_variables) == sort(["AUDIT_BUCKET", "DEPLOYMENT", "MODEL_ID", "PD_SECRET_ARN"]) &&
+      keys(aws_lambda_function.analysis["discovery"].environment[0].variables) == sort(["AUDIT_BUCKET", "DEPLOYMENT", "JOB_QUEUE_URL"]) &&
+      keys(aws_lambda_function.analysis["worker"].environment[0].variables) == sort(["AUDIT_BUCKET", "DEPLOYMENT", "RUNTIME_ARN", "RUNTIME_QUALIFIER"]) &&
       alltrue([for pol in aws_iam_role_policy.analysis_lambda : !strcontains(pol.policy, "execute-api") && strcontains(pol.policy, "_boundary-analysis/reports/*.json")]) &&
       !strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "execute-api") && strcontains(aws_iam_role_policy.analysis_runtime[0].policy, "s3:if-none-match")
     )
     error_message = "Scheduled report jobs must use real discovery and S3 reports without KB access."
   }
 }
-run "reject_mismatched_signing_region" {
+run "reject_cross_region_incident_secret" {
   command = plan
   plan_options { target = [aws_ecr_repository.analysis] }
   variables { post_investigation_analysis = {
-    report_only  = false
-    kb_url       = "https://abcdefghij.execute-api.us-east-1.amazonaws.com/v1"
-    kb_stage_arn = "arn:aws:execute-api:us-west-2:210987654321:abcdefghij/$default"
+    pd_secret_arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:analysis/incident-read-test01"
   } }
   expect_failures = [var.post_investigation_analysis]
 }

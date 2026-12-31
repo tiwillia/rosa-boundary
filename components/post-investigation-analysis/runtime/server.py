@@ -4,7 +4,6 @@ import json
 import os
 import logging
 import time
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import boto3
@@ -12,130 +11,45 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 import analysis
-import completion
-
-PREFIX = "_boundary-analysis/"
-MAX_CHECKPOINT = 1024 * 1024
-
-
-class Deferred(Exception):
-    """The required external KB is not configured."""
+import evidence
+import jobs
 
 
 def invoke(job):
-    client = None
-    if not completion.report_only():
-        from kb import KB, Unconfigured
-
-        try:
-            client = KB.from_env()
-        except Unconfigured:
-            raise Deferred() from None
-        if client is None:
-            raise Deferred()
-
-    import evidence
-    import jobs
-
     config = Config(connect_timeout=3, read_timeout=90, retries={"total_max_attempts": 1})
-    return process(job, s3=boto3.client("s3", config=config), bucket=os.environ["AUDIT_BUCKET"],
-                   kb=client, verify=jobs.verify, collect=evidence.collect,
+    return process(job, bucket=os.environ["AUDIT_BUCKET"], s3=boto3.client("s3", config=config),
+                   verify=jobs.verify, collect=evidence.collect,
                    model_factory=lambda: boto3.client("bedrock-runtime", config=config))
 
 
-def load(s3, bucket, key):
-    if not completion.object_exists(s3, bucket, key):
-        return None
-    response = s3.get_object(Bucket=bucket, Key=key)
-    with closing(response["Body"]) as stream:
-        data = stream.read(MAX_CHECKPOINT + 1)
-    if len(data) > MAX_CHECKPOINT:
-        raise ValueError("oversized checkpoint")
-    value = json.loads(data)
-    if not isinstance(value, dict):
-        raise ValueError("invalid checkpoint")
-    return value
-
-
-def choose(s3, bucket, key, value):
-    """First durable draft wins. Never proceed with a losing local draft."""
-    body = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    if len(body) > MAX_CHECKPOINT:
-        raise ValueError("oversized checkpoint")
-    try:
-        s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", IfNoneMatch="*")
-    except ClientError as error:
-        if error.response["Error"]["Code"] not in ("412", "PreconditionFailed"):
-            raise  # Including 409 ConditionalRequestConflict: retry the invocation.
-        winner = load(s3, bucket, key)
-        if winner is None:
-            raise RuntimeError("checkpoint unavailable")
-        return winner
-    return value
-
-
-def identity(job):
-    return {"analysisId": job["analysisId"], "investigationId": job["investigationId"],
-            "pagerDutyRef": "https://api.pagerduty.com/incidents/" + job["incidentId"]}
-
-
-def report(job, proposal):
-    draft, refs = proposal["draft"], proposal["refs"]
-    return analysis.contract("Analysis", {
-        **identity(job), **analysis.resolve({k: draft[k] for k in ("summary", "citations")}, refs),
-        "conclusion": "no_confirmed_match", "entries": [analysis.resolve(e, refs) for e in draft["entries"]]})
-
-
-def record(job, kb, proposal):
-    analysis.validate(proposal, report_only=False)
-    result = report(job, proposal)
-    decision = proposal["draft"]["decision"]
-    refs = proposal["refs"]
-    aid = job["analysisId"]
-    if decision["kind"] != "no_confirmed_match":
-        if decision["kind"] == "reuse":
-            revision = proposal["candidates"][decision["candidate"] - 1]
-        else:
-            solution = analysis.resolve(decision["solution"], refs)
-            # Links are never supplied by the model. The incident reference is application-owned.
-            solution["referenceLinks"] = [result["pagerDutyRef"]]
-            publication = analysis.contract("Publish", {"solution": solution, "reason": decision["rationale"]})
-            receipt = kb.publish(publication["solution"], publication["reason"], "publish-" + aid)
-            revision = {"solutionId": receipt["id"], "revision": receipt["revision"]}
-        result.update(conclusion="confirmed", match=analysis.resolve({**revision, "rationale": decision["rationale"],
-                                                                     "citations": decision["citations"]}, refs))
-    analysis.contract("Analysis", result)
-    receipt = kb.record(job["incidentId"], result, "record-" + aid)
-    analysis.contract("RecordedAnalysis", receipt)
-    if any(receipt[k] != job[k] for k in ("analysisId", "incidentId", "investigationId")):
-        raise ValueError("mismatched record receipt")
-
-
-def process(job, *, s3, bucket, kb, verify, collect, model_factory):
+def process(job, *, s3, bucket, verify, collect, model_factory):
     receipt = verify(job, s3, bucket)
     if not isinstance(receipt, dict):
         raise ValueError("invalid receipt")
-    aid = analysis.contract("Id", job["analysisId"])
-    report_only = kb is None
-    success = {"analysisId": aid, "status": "reported" if report_only else "recorded"}
-    if not report_only and kb.exists(job["incidentId"], aid):
+    success = {"analysisId": job["analysisId"], "status": "reported"}
+    if jobs.read_report(s3, bucket, job) is not None:
         return success
-    folder = "reports" if report_only else "checkpoints"
-    key = f"{PREFIX}{folder}/{aid}.json"
-    stored = load(s3, bucket, key)
-    if stored is None:
-        rows = collect(job, receipt)
-        proposal = analysis.propose(rows, kb, model_factory())
-        value = report(job, proposal) if report_only else {"identity": identity(job), "proposal": proposal}
-        stored = choose(s3, bucket, key, value)
-    if report_only:
-        analysis.contract("Analysis", stored)
-        if stored["conclusion"] != "no_confirmed_match" or any(stored[k] != v for k, v in identity(job).items()):
-            raise ValueError("mismatched report")
-    else:
-        if stored["identity"] != identity(job):
-            raise ValueError("mismatched checkpoint")
-        record(job, kb, stored["proposal"])
+
+    rows = collect(job, receipt)
+    proposal = analysis.propose(rows, model_factory())
+    draft, refs = proposal["draft"], proposal["refs"]
+    report = {
+        **jobs.identity(job),
+        **analysis.resolve({k: draft[k] for k in ("summary", "citations")}, refs),
+        "entries": [analysis.resolve(e, refs) for e in draft["entries"]],
+    }
+    jobs.validate_report(job, report)
+    body = jobs.canonical(report)
+    if len(body) > jobs.REPORT_LIMIT:
+        raise ValueError("oversized report")
+    try:
+        s3.put_object(Bucket=bucket, Key=jobs.report_key(job), Body=body, ContentType="application/json", IfNoneMatch="*")
+    except ClientError as error:
+        # Another invocation won. Only acknowledge its report after verifying it.
+        if error.response["Error"]["Code"] not in ("412", "PreconditionFailed"):
+            raise
+        if jobs.read_report(s3, bucket, job) is None:
+            raise RuntimeError("report unavailable") from None
     return success
 
 
@@ -180,24 +94,14 @@ class Handler(BaseHTTPRequestHandler):
             size = int(sizes[0])
             if size > 16 * 1024:
                 return self.send_error(413)
-            def unique(pairs):
-                result = dict(pairs)
-                if len(pairs) != len(result):
-                    raise ValueError
-                return result
             raw = self.rfile.read(size)
             if len(raw) != size:
                 return self.send_error(400)
-            job = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-            if not isinstance(job, dict):
-                return self.send_error(400)
+            job = jobs.decode(raw.decode("utf-8"))
         except (ValueError, RecursionError, OSError):
             return self.send_error(400)
         try:
             result = invoke(job)
-        except Deferred:
-            logging.warning("kb_unconfigured")
-            return self.reply(503, {"error": "kb_unconfigured"})
         except Exception:
             logging.warning("analysis_failed")
             return self.reply(503, {"error": "analysis_failed"})

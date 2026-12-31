@@ -203,3 +203,61 @@ def verify(job, s3, bucket):
     current, receipt = resolve(s3, bucket, job['cluster'], job['investigationId'])
     require(current == job)
     return receipt
+
+
+def object_exists(s3, bucket, key):
+    # With prefix-conditioned ListBucket grants, an absent GET/HEAD can be a
+    # 403 rather than a 404. List the exact key instead; never swallow denial.
+    response = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+    return any(obj['Key'] == key for obj in response.get('Contents', []))
+
+
+REPORT_LIMIT = 1 << 20
+
+
+def report_key(job):
+    require(match(SEGMENT, job['analysisId']))
+    return f"_boundary-analysis/reports/{job['analysisId']}.json"
+
+
+def identity(job):
+    return {'analysisId': job['analysisId'], 'investigationId': job['investigationId'],
+            'pagerDutyRef': 'https://api.pagerduty.com/incidents/' + job['incidentId']}
+
+
+def check_citations(refs):
+    require(isinstance(refs, list) and 1 <= len(refs) <= 96)
+    for ref in refs:
+        require(isinstance(ref, dict) and set(ref) == {'locator', 'position'})
+        require(all(isinstance(v, str) and v.strip() and len(v) <= 2048 for v in ref.values()))
+
+
+def check_outcome(entry):
+    outcomes = ('worked', 'failed', 'unknown') if entry['kind'] == 'actual_action' else ('not_applicable',)
+    require(entry['outcome'] in outcomes)
+
+
+def validate_report(job, report):
+    # Discovery, worker and runtime must agree on what counts as a durable result.
+    expected = identity(job)
+    fields(report, **expected)
+    require(set(report) == set(expected) | {'summary', 'entries', 'evidenceRefs'})
+    require(isinstance(report['summary'], str) and report['summary'].strip())
+    check_citations(report['evidenceRefs'])
+    require(isinstance(report['entries'], list) and len(report['entries']) <= 40)
+    for entry in report['entries']:
+        require(isinstance(entry, dict) and set(entry) == {'kind', 'actor', 'description', 'outcome', 'evidenceRefs'})
+        require(entry['kind'] in ('finding', 'suggested_action', 'actual_action'))
+        require(entry['actor'] in ('ai', 'sre', 'unknown'))
+        require(isinstance(entry['description'], str) and entry['description'].strip())
+        check_outcome(entry)
+        check_citations(entry['evidenceRefs'])
+
+
+def read_report(s3, bucket, job):
+    key = report_key(job)
+    if not object_exists(s3, bucket, key):
+        return None
+    report = document(s3, bucket, key, REPORT_LIMIT)
+    validate_report(job, report)
+    return report

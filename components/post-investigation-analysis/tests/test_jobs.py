@@ -3,14 +3,11 @@ import hashlib
 import io
 import json
 import os
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from botocore.exceptions import ClientError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lambda_src'))
 
 
 def encode(value):
@@ -105,8 +102,7 @@ class Jobs(unittest.TestCase):
         import discovery
         sqs = Mock()
         sqs.send_message.return_value = {'ResponseMetadata': {'HTTPStatusCode': 200}, 'MessageId': 'm'}
-        with patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'sqs':sqs}[name]), \
-                patch('kb.KB.from_env', side_effect=AssertionError('unexpected KB')):
+        with patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'sqs':sqs}[name]):
             sqs.send_message.side_effect = RuntimeError('queue unavailable')
             with self.assertRaises(RuntimeError):
                 discovery.handler({}, None)
@@ -118,20 +114,18 @@ class Jobs(unittest.TestCase):
             discovery.handler({}, None)
             self.assertEqual(sqs.send_message.call_count, 2)
 
-    def test_discovery_skips_unprovenanced_closes_and_preserves_cursor_on_kb_failure(self):
+    def test_discovery_skips_unprovenanced_closes_and_preserves_cursor_on_report_failure(self):
         import discovery
         sqs = Mock()
-        with patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'sqs':sqs}[name]), \
-                patch.dict(os.environ, {'REPORT_ONLY':'false'}), patch('kb.KB.from_env') as client:
-            client.return_value.exists.side_effect = RuntimeError('KB unavailable')
-            with self.assertRaises(RuntimeError):
+        with patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'sqs':sqs}[name]):
+            with patch('jobs.read_report', side_effect=PermissionError()), self.assertRaises(PermissionError):
                 discovery.handler({}, None)
             self.assertNotIn(discovery.CURSOR, self.s3.objects)
             del self.s3.objects[self.request_key]
             discovery.handler({}, None)
             sqs.send_message.assert_not_called()
 
-    def test_worker_requires_exact_runtime_confirmation_in_selected_mode(self):
+    def test_worker_requires_exact_runtime_confirmation(self):
         import worker
         agent = Mock()
         event = {'Records':[{'body':json.dumps(self.job)}]}
@@ -140,31 +134,23 @@ class Jobs(unittest.TestCase):
         def response(status, analysis=None, code=200):
             return {'ResponseMetadata':{'HTTPStatusCode':200}, 'statusCode':code, 'contentType':'application/json',
                     'response':io.BytesIO(encode({'analysisId':analysis or self.job['analysisId'],'status':status}))}
-        ledger = Mock()
-        ledger.exists.return_value = False
-        for report, expected, other in [(True,'reported','recorded'),(False,'recorded','reported')]:
-            with self.subTest(report=report), patch.dict(os.environ, {'REPORT_ONLY':str(report).lower()}), \
-                    patch('kb.KB.from_env', return_value=ledger) as kb_factory, \
-                    patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'bedrock-agentcore':agent}[name]) as aws:
-                for fail in [response(other),response(expected,analysis='other'),response(expected,code=202),
-                             dict(response(expected), contentType='text/event-stream')]:
-                    agent.invoke_agent_runtime.return_value = fail
-                    with self.assertRaises(RuntimeError):
-                        worker.handler(event,context)
-                agent.invoke_agent_runtime.return_value = response(expected)
-                worker.handler(event,context)
-                self.assertEqual(json.loads(agent.invoke_agent_runtime.call_args.kwargs['payload']),self.job)
-                self.assertEqual(agent.invoke_agent_runtime.call_args.kwargs['qualifier'],'pinned')
-                self.assertLess(aws.call_args.kwargs['config'].read_timeout,95)
-                if report:
-                    kb_factory.assert_not_called()
-                else:
-                    ledger.exists.assert_called_with('P123', self.job['analysisId'])
+        expected, other = 'reported', 'recorded'
+        with patch('boto3.client', side_effect=lambda name, **kw: {'s3':self.s3,'bedrock-agentcore':agent}[name]) as aws:
+            for fail in [response(other),response(expected,analysis='other'),response(expected,code=202),
+                         dict(response(expected), contentType='text/event-stream')]:
+                agent.invoke_agent_runtime.return_value = fail
+                with self.assertRaises(RuntimeError):
+                    worker.handler(event,context)
+            agent.invoke_agent_runtime.return_value = response(expected)
+            worker.handler(event,context)
+            self.assertEqual(json.loads(agent.invoke_agent_runtime.call_args.kwargs['payload']),self.job)
+            self.assertEqual(agent.invoke_agent_runtime.call_args.kwargs['qualifier'],'pinned')
+            self.assertLess(aws.call_args.kwargs['config'].read_timeout,95)
 
     def test_worker_rejects_bad_batches_and_deduplicates_without_runtime(self):
         import worker
         record = {'body':json.dumps(self.job)}
-        with patch('boto3.client', return_value=self.s3) as aws, patch('kb.KB.from_env') as kb:
+        with patch('boto3.client', return_value=self.s3) as aws:
             for records in [[],[record,record],[{'body':json.dumps(dict(self.job,region='wrong'))}]]:
                 with self.assertRaises(ValueError):
                     worker.handler({'Records':records},None)
@@ -172,22 +158,44 @@ class Jobs(unittest.TestCase):
             self.s3.objects['_boundary-analysis/reports/'+self.job['analysisId']+'.json'] = encode(self.finished_report())
             worker.handler({'Records':[record]},None)
             self.assertEqual([x.args[0] for x in aws.call_args_list], ['s3'])
-            kb.assert_not_called()
-            with patch.dict(os.environ, {'REPORT_ONLY':'false'}):
-                kb.return_value.exists.return_value = True
-                worker.handler({'Records':[record]},None)
-                kb.return_value.exists.assert_called_once_with('P123',self.job['analysisId'])
 
     def test_report_marker_must_identify_completed_job(self):
-        import completion
+        import jobs
         key = '_boundary-analysis/reports/'+self.job['analysisId']+'.json'
         self.s3.objects[key] = encode(dict(self.finished_report(), analysisId='other'))
         with self.assertRaises(ValueError):
-            completion.completed(None, self.s3, 'audit', self.job)
+            jobs.read_report(self.s3, 'audit', self.job)
 
     def finished_report(self):
         return {'analysisId':self.job['analysisId'], 'investigationId':self.job['investigationId'],
-                'pagerDutyRef':'https://api.pagerduty.com/incidents/P123', 'conclusion':'no_confirmed_match'}
+                'pagerDutyRef':'https://api.pagerduty.com/incidents/P123', 'summary':'Resolved',
+                'entries':[], 'evidenceRefs':[{'locator':'notes','position':'1'}]}
+
+    def test_report_lookup_requires_configured_bucket(self):
+        import worker
+        del os.environ['AUDIT_BUCKET']
+        with patch('boto3.client') as aws, self.assertRaises(KeyError):
+            worker.handler({'Records':[{'body':json.dumps(self.job)}]}, None)
+        aws.assert_not_called()
+
+    def test_missing_report_is_not_read_failure(self):
+        import jobs
+        self.assertIsNone(jobs.read_report(self.s3, 'audit', self.job))
+        with patch.object(self.s3, 'list_objects_v2', side_effect=PermissionError()), self.assertRaises(PermissionError):
+            jobs.read_report(self.s3, 'audit', self.job)
+
+    def test_report_key_is_scoped_to_one_analysis(self):
+        import jobs
+        self.assertEqual(jobs.report_key(self.job), '_boundary-analysis/reports/'+self.job['analysisId']+'.json')
+        with self.assertRaises(ValueError):
+            jobs.report_key(dict(self.job, analysisId='../other'))
+
+    def test_report_requires_incident_and_evidence(self):
+        import jobs
+        for change in [{'pagerDutyRef':'https://api.pagerduty.com/incidents/P999'}, {'evidenceRefs':[]}]:
+            self.s3.objects[jobs.report_key(self.job)] = encode(dict(self.finished_report(), **change))
+            with self.assertRaises(ValueError):
+                jobs.read_report(self.s3, 'audit', self.job)
 
     def test_authority_cannot_be_rebased_to_another_bucket_or_unknown_close_trigger(self):
         import jobs

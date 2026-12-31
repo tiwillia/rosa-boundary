@@ -6,7 +6,6 @@ from contextlib import closing
 import boto3
 from botocore.config import Config
 
-import completion
 import jobs
 
 
@@ -23,13 +22,10 @@ def handler(event, context):
         raise ValueError('invalid job envelope')
     job = jobs.decode(body)
     jobs.validate(job)
-    ledger = completion.ledger()
     bucket = os.environ['AUDIT_BUCKET']
-    s3 = None
-    if ledger is None:
-        s3 = boto3.client('s3', config=Config(connect_timeout=3, read_timeout=8,
-                                              retries={'total_max_attempts': 2}))
-    if completion.completed(ledger, s3, bucket, job):
+    config = Config(connect_timeout=3, read_timeout=8, retries={'total_max_attempts': 2})
+    s3 = boto3.client('s3', config=config)
+    if jobs.read_report(s3, bucket, job) is not None:
         return
 
     # Leave time for connect, reading the small confirmation and Lambda teardown.
@@ -41,7 +37,7 @@ def handler(event, context):
     agent = boto3.client('bedrock-agentcore', config=Config(connect_timeout=3, read_timeout=seconds,
                                                             retries={'total_max_attempts': 1}))
     session = str(uuid.uuid4())
-    expected = {'analysisId': job['analysisId'], 'status': 'reported' if ledger is None else 'recorded'}
+    expected = {'analysisId': job['analysisId'], 'status': 'reported'}
     try:
         result = agent.invoke_agent_runtime(agentRuntimeArn=os.environ['RUNTIME_ARN'], qualifier=os.environ['RUNTIME_QUALIFIER'],
                                            runtimeSessionId=session, contentType='application/json', accept='application/json',

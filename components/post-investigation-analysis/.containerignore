@@ -1,8 +1,0 @@
-**
-!requirements.lock
-!runtime/
-!runtime/**
-!lambda_src/
-!lambda_src/*.py
-**/__pycache__/
-**/*.pyc

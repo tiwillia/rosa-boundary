@@ -4,8 +4,8 @@ terraform {
   required_providers {
     aws = {
       source = "hashicorp/aws"
-      # AgentCore runtime/endpoint schema verified with 6.58 and later.
-      version = ">= 6.58.0, < 7.0"
+      # ECS s3files_volume_configuration was introduced in 6.41.0.
+      version = ">= 6.41.0, < 7.0"
     }
   }
 }
