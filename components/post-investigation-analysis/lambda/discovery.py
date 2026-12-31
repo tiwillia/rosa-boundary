@@ -25,26 +25,31 @@ def handler(event, context):
     page = s3.list_objects_v2(Bucket=bucket, Prefix=jobs.STATUS, MaxKeys=PAGE_SIZE, **options)
     checked = sent = skipped = 0
     objects = page.get('Contents', [])
-    for entry in objects:
-        if context is not None and context.get_remaining_time_in_millis() < 30000:
-            return {'checked': checked, 'sent': sent, 'skipped': skipped}
-        key = entry['Key']
-        match = re.fullmatch(re.escape(jobs.STATUS) + rf'({jobs.SEGMENT})/({jobs.SEGMENT})\.json', key)
-        if match:
-            try:
-                job, _ = jobs.resolve(s3, bucket, *match.groups())
-            except jobs.Ineligible:
-                skipped += 1
-            else:
-                if jobs.read_report(s3, bucket, job) is None:
-                    response = sqs.send_message(QueueUrl=queue, MessageBody=jobs.canonical(job).decode())
-                    if not response.get('MessageId') or response['ResponseMetadata']['HTTPStatusCode'] != 200:
-                        raise RuntimeError('queue did not confirm dispatch')
-                    sent += 1
-        checked += 1
-        # Crash before this write: duplicate. Crash after it: dispatch is durable.
-        last = checked == len(objects) and not page['IsTruncated']
-        s3.put_object(Bucket=bucket, Key=CURSOR, Body=jobs.canonical({'after': '' if last else key}))
-    if not objects and after:
-        s3.put_object(Bucket=bucket, Key=CURSOR, Body=jobs.canonical({'after': ''}))
+    cursor = after
+    try:
+        for entry in objects:
+            if context is not None and context.get_remaining_time_in_millis() < 30000:
+                break
+            key = entry['Key']
+            match = re.fullmatch(re.escape(jobs.STATUS) + rf'({jobs.SEGMENT})/({jobs.SEGMENT})\.json', key)
+            if match:
+                try:
+                    job, _ = jobs.resolve(s3, bucket, *match.groups())
+                except jobs.Ineligible:
+                    skipped += 1
+                else:
+                    if jobs.read_report(s3, bucket, job) is None:
+                        response = sqs.send_message(QueueUrl=queue, MessageBody=jobs.canonical(job).decode())
+                        if not response.get('MessageId') or response['ResponseMetadata']['HTTPStatusCode'] != 200:
+                            raise RuntimeError('queue did not confirm dispatch')
+                        sent += 1
+            checked += 1
+            cursor = key
+        else:
+            if not page['IsTruncated']:
+                cursor = ''
+    finally:
+        # Save only confirmed progress, even if the next dispatch failed.
+        if cursor != after:
+            s3.put_object(Bucket=bucket, Key=CURSOR, Body=jobs.canonical({'after': cursor}))
     return {'checked': checked, 'sent': sent, 'skipped': skipped}

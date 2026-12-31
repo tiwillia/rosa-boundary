@@ -1,6 +1,5 @@
 """Read-only evidence projection. Nothing here interprets source text as instructions."""
 from contextlib import closing
-import hashlib
 import json
 import os
 import re
@@ -10,6 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import boto3
 
+import jobs
 
 class EvidenceError(RuntimeError):
     """Safe, low-cardinality failure category suitable for retry reporting."""
@@ -121,94 +121,23 @@ def _incident(incident, region):
 # fixture and audit access runbook; never list or follow arbitrary entries.
 _NOTES = ("notes.txt", "workspace/notes.txt")
 _NOTE_BYTES = 64 << 10
-_PROOF_BYTES = 8 << 20
-_UUID = r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
-def _require(condition):
-    if not condition:
-        raise EvidenceError("evidence_provenance_mismatch")
-
-
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def _get(client, bucket, key, limit, version=None):
-    try:
-        params = {"VersionId": version} if version is not None else {}
-        obj = client.get_object(Bucket=bucket, Key=key, **params)
-        with closing(obj["Body"]) as body:
-            if version is not None:
-                _require(obj.get("VersionId") == version)
-            data = body.read(limit + 1)
-        if len(data) > limit:
-            raise EvidenceError("evidence_size_limit")
-        return data
-    except EvidenceError:
-        raise
-    except Exception:
-        raise EvidenceError("s3_read_failed") from None
-
-
-def _workspace(job, receipt, bucket, region):
-    ap, attempt = job["accessPoint"], job["attempt"]
-    cluster, inv = job["cluster"], job["investigationId"]
-    seal, token = receipt["seal"], receipt["request_token"]
-    _require(re.fullmatch(r"fsap-[0-9a-f]{8,32}", ap) and
-             all(re.fullmatch(_UUID, key) for key in (attempt, seal, token)) and
-             all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key) for key in (cluster, inv)))
-    prefix = f"_boundary-close/evidence/{ap}/attempts/{attempt}/"
+def _notes(client, bucket, prefix, entry, version):
     uri = f"s3://{bucket}/{prefix}"
-    receipt_key = f"_boundary-close/{ap}/{seal}.json"
-    scoped = dict(schema_version=2, access_point_id=ap, attempt_id=attempt, request_token=token, seal=seal)
-    source_scope = dict(scoped, cluster_id=cluster, investigation_id=inv)
-    dest_digest = _sha((uri + "workspace/").encode())
-    def matches(record, fields):
-        return all(record.get(k) == v for k, v in fields.items())
-    _require(job["receiptKey"] == receipt_key and receipt.get("cleanup_complete") is True and
-             matches(receipt, dict(source_scope, deployment=job["deployment"], assurance="observed-quiescence",
-                                   status="verified", workspace_uri_sha256=dest_digest,
-                                   manifest_ref=uri+"source-manifest.json", verification_ref=uri+"verification.json")))
-    client = boto3.client("s3", region_name=region)
-    status = json.loads(_get(client, bucket, f"_boundary-close/status/{cluster}/{inv}.json", 16 << 10))
-    _require(matches(status, dict(kind="close_status", schema_version=1, status="completed", cluster_id=cluster,
-                                  investigation_id=inv, receipt_key=receipt_key, access_point_id=ap,
-                                  attempt_id=attempt, request_token=token)))
-    proof_raw = _get(client, bucket, prefix + "verification.json", _PROOF_BYTES)
-    _require(_sha(proof_raw) == status["verification_sha256"])
-    proof = json.loads(proof_raw)
-    _require(matches(proof, dict(scoped, kind="close_verification", deployment=job["deployment"],
-                                 assurance="observed-quiescence", destination_uri_sha256=dest_digest,
-                                 manifest_sha256=receipt["manifest_sha256"])))
-    manifest_raw = _get(client, bucket, prefix + "source-manifest.json", _PROOF_BYTES)
-    _require(_sha(manifest_raw) == proof["source_sha256"])
-    manifest = json.loads(manifest_raw)
-    _require(matches(manifest, dict(source_scope, kind="close_source_manifest", manifest_sha256=receipt["manifest_sha256"])))
-    entries, versions = manifest["entries"], proof["version_ids_in_manifest_order"]
-    _require(isinstance(entries, list) and isinstance(versions, list) and
-             len(entries) == manifest["file_count"] == len(versions) == receipt["object_versions"] and
-             _sha(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()) == receipt["manifest_sha256"])
-    rows = []
-    for name in _NOTES:
-        selected = [(e, v) for e, v in zip(entries, versions) if e["key"] == name]
-        _require(len(selected) <= 1)
-        if selected:
-            entry, version = selected[0]
-            rows.extend(_notes(client, bucket, prefix, name, entry, version))
-    return rows or [_row(uri + "source-manifest.json", "entries", "Gap: no approved responder notes in verified workspace.")]
-
-
-def _notes(client, bucket, prefix, name, entry, version):
-    uri = f"s3://{bucket}/{prefix}"
-    _require(isinstance(version, str) and 0 < len(version) <= 1024 and version.strip().lower() not in ("", "null"))
+    key = prefix + "workspace/" + entry["key"]
     length = entry["length"]
-    _require(type(length) is int and length >= 0)
     if length > _NOTE_BYTES:
         return [_row(uri + "source-manifest.json", "entries", "Gap: verified responder notes exceed the read limit.")]
-    raw = _get(client, bucket, prefix + "workspace/" + name, length, version)
-    _require(len(raw) == length and _sha(raw) == entry["sha256"])
-    locator = uri + "workspace/" + name
+    try:
+        obj = client.get_object(Bucket=bucket, Key=key, VersionId=version)
+        with closing(obj["Body"]) as body:
+            raw = body.read(length + 1)
+    except Exception:
+        raise EvidenceError("s3_read_failed") from None
+    if obj.get("VersionId") != version or len(raw) != length or jobs.digest(raw) != entry["sha256"]:
+        raise EvidenceError("evidence_provenance_mismatch")
+    locator = f"s3://{bucket}/{key}"
     try:
         lines = raw.decode("utf-8").splitlines()
     except UnicodeDecodeError:
@@ -222,22 +151,20 @@ def _notes(client, bucket, prefix, name, entry, version):
     return rows or [_row(locator, "coverage", "Gap: no approved terms projected from responder notes.")]
 
 
-def collect(job, receipt):
-    """Materialize from jobs.verify's independently corroborated envelope and receipt."""
-    try:
-        bucket, deployment = os.environ["AUDIT_BUCKET"], os.environ["DEPLOYMENT"]
-        region = os.environ.get("AWS_REGION") or os.environ["AWS_DEFAULT_REGION"]
-        _require(job["deployment"] == deployment and job["region"] == region and
-                 re.fullmatch(r"[A-Z0-9]{1,61}", job["incidentId"]))
-        workspace = _workspace(job, receipt, bucket, region)
-        incident = _incident(job["incidentId"], region)
-    except EvidenceError:
-        raise
-    except Exception:
-        raise EvidenceError("invalid_evidence_bundle") from None
+def collect(job, manifest, s3, bucket):
+    """Read only named, version-pinned files from jobs.verify, never event paths."""
+    prefix, files = manifest
+    workspace = []
+    for entry, version in files:
+        if entry["key"] in _NOTES:
+            workspace.extend(_notes(s3, bucket, prefix, entry, version))
+    if not workspace:
+        workspace.append(_row(f"s3://{bucket}/{prefix}source-manifest.json", "entries",
+                              "Gap: no approved responder notes in verified workspace."))
+    incident = _incident(job["incidentId"], job["region"])
     # No authenticated task-to-shell mapping is published by the current
     # finalizer. Do not use request event fields, time proximity or container
     # streams, and do not query CloudTrail or Bedrock invocation payloads.
-    gap = _row(f"cloudwatch:/ecs/{deployment}/ssm-sessions", "coverage",
+    gap = _row(f"cloudwatch:/ecs/{job['deployment']}/ssm-sessions", "coverage",
                "Gap: no authoritative task-to-shell mapping; ECS Exec transcripts not read.")
     return incident + workspace + [gap]

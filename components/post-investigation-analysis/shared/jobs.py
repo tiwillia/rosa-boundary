@@ -12,7 +12,7 @@ STATUS = '_boundary-close/status/'
 CONTROL_LIMIT = 16 << 10
 EVIDENCE_LIMIT = 8 << 20
 SEGMENT = r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
-AP = r'fsap-[0-9a-f]{8,}'
+AP = r'fsap-[0-9a-f]{8,32}'
 UUID4 = r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 INCIDENT = r'[A-Z0-9]{1,61}'
 FIELDS = {'deployment', 'region', 'cluster', 'investigationId', 'incidentId', 'accessPoint',
@@ -144,11 +144,10 @@ def resolve(s3, bucket, cluster, inv):
                incidentId=incident, accessPoint=ap, attempt=attempt, receiptKey=status.get('receipt_key'),
                analysisId=analysis_id(deployment, region(), ap, attempt))
     validate(job)
-    receipt = verified_receipt(s3, bucket, job, req, status)
-    return job, receipt
+    return job, verified_manifest(s3, bucket, job, req, status)
 
 
-def verified_receipt(s3, bucket, job, req, status):
+def verified_manifest(s3, bucket, job, req, status):
     cluster, inv = job['cluster'], job['investigationId']
     ap, attempt = job['accessPoint'], job['attempt']
     deployment, token = job['deployment'], status['request_token']
@@ -175,11 +174,6 @@ def verified_receipt(s3, bucket, job, req, status):
     source = document(s3, bucket, prefix+'source-manifest.json', EVIDENCE_LIMIT, proof['source_sha256'])
     fields(source, **sealed, kind='close_source_manifest', cluster_id=cluster, investigation_id=inv,
            manifest_sha256=receipt['manifest_sha256'])
-    verify_manifest(source, proof, receipt)
-    return receipt
-
-
-def verify_manifest(source, proof, receipt):
     entries, versions = source.get('entries'), proof.get('version_ids_in_manifest_order')
     require(isinstance(entries, list) and isinstance(versions, list) and len(entries) == len(versions))
     fields(source, file_count=len(entries))
@@ -193,16 +187,17 @@ def verify_manifest(source, proof, receipt):
         require(isinstance(key, str) and key.isprintable() and '\\' not in key and key not in seen
                 and not any(p in ('', '.', '..') for p in key.split('/')) and not key.startswith(('.kube/', '.config/ocm/')))
         require(type(entry['length']) is int and entry['length'] >= 0 and match('[0-9a-f]{64}', entry['sha256']))
-        require(isinstance(version, str) and version.strip().lower() not in ('', 'null'))
+        require(isinstance(version, str) and len(version) <= 1024 and version.strip().lower() not in ('', 'null'))
         seen.add(key)
+    return prefix, zip(entries, versions)
 
 
 def verify(job, s3, bucket):
     """Independently derive the eligible job from current protected records."""
     validate(job)
-    current, receipt = resolve(s3, bucket, job['cluster'], job['investigationId'])
+    current, manifest = resolve(s3, bucket, job['cluster'], job['investigationId'])
     require(current == job)
-    return receipt
+    return manifest
 
 
 def object_exists(s3, bucket, key):

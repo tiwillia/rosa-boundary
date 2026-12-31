@@ -2,6 +2,9 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+from test_jobs import VerifiedClose
+
+
 class ConfigurationTests(unittest.TestCase):
     def test_missing_audit_bucket_fails_before_client_creation(self):
         import server
@@ -15,10 +18,9 @@ JOB = {"deployment": "dev", "region": "us-east-1", "cluster": "example",
        "investigationId": "inv1", "incidentId": "P12345", "accessPoint": "fsap-123",
        "attempt": "attempt1", "receiptKey": "receipt", "analysisId": "run1"}
 REF = {"locator": "s3://audit/file", "position": "lines 1-4"}
-ROWS = [{**REF, "text": "Service timeout observed. Verified rollback restored service.\n" + "Authorization: " + "Bearer " + "SAMPLE_NOT_FOR_EXPORT"}]
-ENTRY = {"kind": "actual_action", "actor": "sre", "outcome": "worked",
-         "description": "The verified rollback restored service.", "citations": [1]}
-DRAFT = {"summary": "Route change investigated.", "citations": [1], "entries": [ENTRY]}
+ROWS = [{**REF, "text": "Source mentions (context and outcome unverified): CrashLoopBackOff\n" + "Authorization: " + "Bearer " + "SAMPLE_NOT_FOR_EXPORT"}]
+ENTRY = {"description": "Notes mention CrashLoopBackOff.", "citations": [1]}
+DRAFT = {"summary": "CrashLoopBackOff mentioned.", "citations": [1], "entries": [ENTRY]}
 
 
 class AnalysisTests(unittest.TestCase):
@@ -37,16 +39,17 @@ class AnalysisTests(unittest.TestCase):
         proposal = self.draft(DRAFT)
         self.assertNotIn("SAMPLE_NOT_FOR_EXPORT", str(self.bedrock.converse.call_args))
         self.assertNotIn(REF["locator"], str(self.bedrock.converse.call_args))
-        self.assertEqual(proposal["refs"], [REF])
-        self.assertNotIn("Service timeout observed", json.dumps(proposal))
+        self.assertEqual(proposal["evidenceRefs"], [REF])
+        self.assertNotIn("Source mentions", json.dumps(proposal))
         self.assertEqual(self.bedrock.converse.call_args.kwargs["modelId"],
                          "us.anthropic.claude-haiku-5-5")
 
     def test_untrusted_citations_outcomes_extra_fields_and_reuse_are_rejected(self):
         for value in [dict(DRAFT, citations=[2]), dict(DRAFT, analysisId="replacement"),
-                      dict(DRAFT, entries=[dict(ENTRY, kind="finding")]),
+                      dict(DRAFT, entries=[dict(ENTRY, kind="suggested_action")]),
+                      dict(DRAFT, entries=[dict(ENTRY, actor="sre")]),
                       dict(DRAFT, entries=[dict(ENTRY, citations=[0])]),
-                      dict(DRAFT, entries=[dict(ENTRY, outcome="not_applicable")]),
+                      dict(DRAFT, entries=[dict(ENTRY, outcome="worked")]),
                       dict(DRAFT, decision={"kind": "reuse", "candidate": 1,
                                             "rationale": "guess", "citations": [1]})]:
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -59,20 +62,28 @@ class AnalysisTests(unittest.TestCase):
     def test_personal_addresses_and_untrusted_links_do_not_enter_report(self):
         value = "Contact engineer@example.invalid. Details at https://example.invalid/private/123"
         proposal = self.draft(dict(DRAFT, summary=value))
-        self.assertNotIn("example.invalid", proposal["draft"]["summary"])
+        self.assertNotIn("example.invalid", proposal["summary"])
 
     def test_model_output_is_redacted_before_report(self):
         proposal = self.draft(dict(DRAFT, summary="token=sample-secret"))
         self.assertNotIn("sample-secret", json.dumps(proposal))
 
 
-class ReportModeTests(unittest.TestCase):
-    def test_default_report_does_not_construct_a_kb_client(self):
+class ReportModeTests(VerifiedClose):
+    def test_verified_notes_produce_only_cited_findings_without_a_kb_client(self):
         import server
-        with patch.dict("os.environ", {"AUDIT_BUCKET": "audit"}, clear=True), \
-                patch("boto3.client"), patch.object(server, "process", return_value="reported", create=True) as process:
-            self.assertEqual(server.invoke(JOB), "reported")
-            self.assertNotIn("kb", process.call_args.kwargs)
+        model = Mock()
+        model.converse.return_value = {"stopReason": "tool_use", "output": {"message": {"content": [
+            {"toolUse": {"name": "submit_draft", "input": DRAFT}}]}}}
+        clients = {"s3": self.s3, "bedrock-runtime": model}
+        with patch("boto3.client", side_effect=lambda name, **kw: clients[name]), patch("evidence._incident", return_value=[]):
+            self.assertEqual(server.invoke(self.job)["status"], "reported")
+        report = json.loads(self.s3.objects[server.jobs.report_key(self.job)])
+        finding, = report["entries"]
+        self.assertEqual((finding["kind"], finding["actor"], finding["outcome"]), ("finding", "unknown", "not_applicable"))
+        self.assertIn("line 2", finding["evidenceRefs"][0]["position"])
+        self.assertNotIn("customtoken", str(model.converse.call_args))
+        self.assertEqual(len(self.s3.calls), 6)
 
 
 class Storage:
@@ -103,18 +114,19 @@ class Storage:
 
 class CommitTests(unittest.TestCase):
     def setUp(self):
-        from server import process
-        self.process = process
+        self.enterContext(patch.dict("os.environ", {"AUDIT_BUCKET": "audit"}))
+        self.verify = self.enterContext(patch("jobs.verify", return_value=("prefix/", [])))
+        self.collect = self.enterContext(patch("evidence.collect", return_value=ROWS))
         self.s3 = Storage()
-        self.verify = Mock(return_value={"verified": True})
-        self.collect = Mock(return_value=ROWS)
         self.model = Mock()
+        clients = {"s3": self.s3, "bedrock-runtime": self.model}
+        self.enterContext(patch("boto3.client", side_effect=lambda name, **kw: clients[name]))
 
     def call(self, draft=DRAFT):
+        import server
         self.model.converse.return_value = {"stopReason": "tool_use", "output": {"message": {"content": [
             {"toolUse": {"name": "submit_draft", "input": draft}}]}}}
-        return self.process(JOB, s3=self.s3, bucket="audit",
-                            verify=self.verify, collect=self.collect, model_factory=lambda: self.model)
+        return server.invoke(JOB)
 
     def test_report_only_durable_readback_without_second_model_call(self):
         expect = {"analysisId": "run1", "status": "reported"}
@@ -125,13 +137,13 @@ class CommitTests(unittest.TestCase):
         self.assertEqual(report["entries"][0]["evidenceRefs"], [REF])
         self.assertEqual(self.call(), expect)
         self.assertEqual(self.verify.call_count, 2)
-        self.collect.assert_called_once_with(JOB, self.verify.return_value)
+        self.collect.assert_called_once_with(JOB, self.verify.return_value, self.s3, "audit")
         self.model.converse.assert_called_once()
 
     def test_cannot_claim_a_working_fix_from_gaps_and_unverified_mentions(self):
         self.collect.return_value = [{**REF, "text": "Source mentions (context and outcome unverified): rollout undo"}]
         with self.assertRaises(ValueError):
-            self.call()
+            self.call(dict(DRAFT, entries=[dict(ENTRY, kind="actual_action", actor="sre", outcome="worked")]))
         self.assertFalse(self.s3.objects)
 
     def test_failed_durable_report_write_does_not_acknowledge(self):

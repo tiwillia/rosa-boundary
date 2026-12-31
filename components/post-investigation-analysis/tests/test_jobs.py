@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 from botocore.exceptions import ClientError
 
 
-
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
 
@@ -22,10 +21,13 @@ class S3:
     def __init__(self):
         self.objects = {}
 
-    def put_object(self, Bucket, Key, Body):
+    def put_object(self, Bucket, Key, Body, **kwargs):
         self.objects[Key] = bytes(Body)
 
-    def get_object(self, Bucket, Key):
+    def get_object(self, Bucket, Key, VersionId=None):
+        self.calls.append((Bucket, Key, VersionId))
+        if VersionId is not None:
+            return {'VersionId': self.version, 'Body': io.BytesIO(self.note)}
         if Key not in self.objects:
             raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
         raw = self.objects[Key]
@@ -36,12 +38,15 @@ class S3:
         return {'Contents': [{'Key': k} for k in keys[:MaxKeys]], 'IsTruncated': len(keys) > MaxKeys}
 
 
-class Jobs(unittest.TestCase):
+class VerifiedClose(unittest.TestCase):
     def setUp(self):
         self.env = self.enterContext(patch.dict(os.environ, dict(DEPLOYMENT='dev', AWS_REGION='us-east-1',
                                      AUDIT_BUCKET='audit', JOB_QUEUE_URL='queue', RUNTIME_ARN='arn',
                                      RUNTIME_QUALIFIER='pinned'), clear=True))
         self.s3 = S3()
+        self.s3.calls = []
+        self.s3.version = 'note-version'
+        self.s3.note = b'secret customtoken\npossible CrashLoopBackOff private\n'
         token, seal, attempt = [f'00000000-0000-4000-8000-00000000000{i}' for i in range(3)]
         ap, cluster, inv = 'fsap-12345678', 'cluster', 'pd-P123'
         self.receipt_key = f'_boundary-close/{ap}/{seal}.json'
@@ -52,20 +57,21 @@ class Jobs(unittest.TestCase):
         scope = dict(cluster_id=cluster, investigation_id=inv, access_point_id=ap, request_token=token)
         sealed = dict(access_point_id=ap, request_token=token, seal=seal, attempt_id=attempt, schema_version=2)
         path = f'/{cluster}/{inv}'
-        entries = [dict(key='notes.txt', length=2, sha256=digest(b'OK'))]
+        entries = [dict(key='.bash_history', length=2, sha256=digest(b'ls')),
+                   dict(key='workspace/notes.txt', length=len(self.s3.note), sha256=digest(self.s3.note))]
         manifest = digest(encode(entries))
         destination = digest((uri+'workspace/').encode())
         source = dict(**sealed, kind='close_source_manifest', cluster_id=cluster, investigation_id=inv,
-                      workspace_present=True, file_count=1, entries=entries, manifest_sha256=manifest)
+                      workspace_present=True, file_count=2, entries=entries, manifest_sha256=manifest)
         quiet = dict(state='idle', nonterminal_tasks=0, active_sessions=0)
         proof = dict(**sealed, kind='close_verification', assurance='observed-quiescence', deployment='dev',
                      mode='request', path=path, filesystem='fs-12345678', quiet_observation=quiet,
                      final_observation=quiet, source_sha256=digest(encode(source)), manifest_sha256=manifest,
-                     destination_uri_sha256=destination, version_ids_in_manifest_order=['version-1'])
+                     destination_uri_sha256=destination, version_ids_in_manifest_order=['history-version', 'note-version'])
         self.receipt = dict(**sealed, assurance='observed-quiescence', status='verified', deployment='dev',
                             cluster_id=cluster, investigation_id=inv, cleanup_complete=True,
                             directory_retained=True, access_point_deleted=True, access_point_path=path,
-                            file_system_id='fs-12345678', object_versions=1, workspace_uri_sha256=destination,
+                            file_system_id='fs-12345678', object_versions=2, workspace_uri_sha256=destination,
                             manifest_sha256=manifest, manifest_ref=uri+'source-manifest.json',
                             verification_ref=uri+'verification.json')
         status = dict(**scope, schema_version=1, kind='close_status', phase='finished', status='completed',
@@ -74,6 +80,7 @@ class Jobs(unittest.TestCase):
         req = dict(**scope, kind='close_request', schema_version=1, deployment='dev', trigger='cli_close',
                    requested_at='2026-12-01T00:00:00+00:00', original_creator_origin='pagerduty',
                    original_creator_incident_id='P123')
+        self.manifest, self.proof, self.status = source, proof, status
         for key, obj in [(self.receipt_key,self.receipt), (self.status_key,status), (self.request_key,req),
                          (self.prefix+'source-manifest.json',source), (self.prefix+'verification.json',proof)]:
             self.s3.objects[key] = encode(obj)
@@ -81,9 +88,13 @@ class Jobs(unittest.TestCase):
                         investigationId=inv, receiptKey=self.receipt_key, incidentId='P123',
                         analysisId=digest(encode(['dev','us-east-1',ap,attempt])))
 
+
+class Jobs(VerifiedClose):
     def test_verify_binds_the_job_to_current_protected_documents(self):
         import jobs
-        self.assertEqual(jobs.verify(self.job, self.s3, 'audit'), self.receipt)
+        prefix, files = jobs.verify(self.job, self.s3, 'audit')
+        self.assertEqual(prefix, self.prefix)
+        self.assertEqual(list(files), list(zip(self.manifest['entries'], ['history-version', 'note-version'])))
         for key in self.job:
             with self.subTest(field=key), self.assertRaises(ValueError):
                 jobs.verify(dict(self.job, **{key: self.job[key]+'x'}), self.s3, 'audit')
@@ -113,6 +124,30 @@ class Jobs(unittest.TestCase):
             self.s3.objects['_boundary-analysis/reports/'+self.job['analysisId']+'.json'] = encode(self.finished_report())
             discovery.handler({}, None)
             self.assertEqual(sqs.send_message.call_count, 2)
+            self.assertNotIn(discovery.CURSOR, self.s3.objects)
+
+    def test_discovery_checkpoints_only_completed_prefix_on_timeout_or_failure(self):
+        import discovery
+        sqs = Mock()
+        ok = {'MessageId': 'm', 'ResponseMetadata': {'HTTPStatusCode': 200}}
+        for name in ('a', 'b', 'c'):
+            self.s3.objects[f'_boundary-close/status/{name}/pd-P123.json'] = b'{}'
+        context = Mock()
+        context.get_remaining_time_in_millis.side_effect = [60000, 50000, 1000]
+        with patch('boto3.client', side_effect=lambda name, **kw: {'s3': self.s3, 'sqs': sqs}[name]), \
+                patch('jobs.resolve', return_value=(self.job, None)), \
+                patch.object(self.s3, 'put_object', wraps=self.s3.put_object) as put:
+            sqs.send_message.return_value = ok
+            self.assertEqual(discovery.handler({}, context)['sent'], 2)
+            put.assert_called_once()
+            self.assertEqual(json.loads(self.s3.objects[discovery.CURSOR])['after'], '_boundary-close/status/b/pd-P123.json')
+            sqs.send_message.side_effect = [ok, RuntimeError('queue unavailable')]
+            with self.assertRaises(RuntimeError):
+                discovery.handler({}, None)
+            self.assertEqual(json.loads(self.s3.objects[discovery.CURSOR])['after'], '_boundary-close/status/c/pd-P123.json')
+            del self.s3.objects[self.status_key]
+            self.assertEqual(discovery.handler({}, None)['checked'], 0)
+            self.assertEqual(json.loads(self.s3.objects[discovery.CURSOR]), {'after': ''})
 
     def test_discovery_skips_unprovenanced_closes_and_preserves_cursor_on_report_failure(self):
         import discovery

@@ -17,27 +17,16 @@ import jobs
 
 def invoke(job):
     config = Config(connect_timeout=3, read_timeout=90, retries={"total_max_attempts": 1})
-    return process(job, bucket=os.environ["AUDIT_BUCKET"], s3=boto3.client("s3", config=config),
-                   verify=jobs.verify, collect=evidence.collect,
-                   model_factory=lambda: boto3.client("bedrock-runtime", config=config))
-
-
-def process(job, *, s3, bucket, verify, collect, model_factory):
-    receipt = verify(job, s3, bucket)
-    if not isinstance(receipt, dict):
-        raise ValueError("invalid receipt")
+    bucket = os.environ["AUDIT_BUCKET"]
+    s3 = boto3.client("s3", config=config)
+    manifest = jobs.verify(job, s3, bucket)
     success = {"analysisId": job["analysisId"], "status": "reported"}
     if jobs.read_report(s3, bucket, job) is not None:
         return success
 
-    rows = collect(job, receipt)
-    proposal = analysis.propose(rows, model_factory())
-    draft, refs = proposal["draft"], proposal["refs"]
-    report = {
-        **jobs.identity(job),
-        **analysis.resolve({k: draft[k] for k in ("summary", "citations")}, refs),
-        "entries": [analysis.resolve(e, refs) for e in draft["entries"]],
-    }
+    rows = evidence.collect(job, manifest, s3, bucket)
+    model = boto3.client("bedrock-runtime", config=config)
+    report = {**jobs.identity(job), **analysis.propose(rows, model)}
     jobs.validate_report(job, report)
     body = jobs.canonical(report)
     if len(body) > jobs.REPORT_LIMIT:

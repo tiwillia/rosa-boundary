@@ -130,18 +130,11 @@ data "archive_file" "analysis" {
   count       = local.analysis_count
   type        = "zip"
   output_path = "${path.module}/.terraform/analysis.zip"
-  # Only application modules, never __pycache__, fixtures or local build products.
   dynamic "source" {
-    for_each = fileset(local.analysis_source, "{lambda,shared}/*.py")
+    for_each = ["lambda/discovery.py", "lambda/worker.py", "shared/jobs.py"]
     content {
       filename = basename(source.value)
       content  = file("${local.analysis_source}/${source.value}")
-    }
-  }
-  lifecycle {
-    precondition {
-      condition     = alltrue([for path in ["lambda/discovery.py", "lambda/worker.py", "shared/jobs.py"] : fileexists("${local.analysis_source}/${path}")])
-      error_message = "Both analysis handlers and the shared jobs module must ship in the Terraform working directory."
     }
   }
 }
