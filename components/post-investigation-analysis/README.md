@@ -2,9 +2,20 @@
 
 After Boundary closes a PagerDuty investigation, this component writes a JSON report to `_boundary-analysis/reports/<analysisId>.json` in the regional audit bucket. The report summarizes findings, cites the evidence and identifies gaps. It does not change the incident, take corrective action or publish to a knowledge base.
 
-## Why Lambda and AgentCore?
+## Architecture
 
-The two Lambda functions find work and deliver it. Bedrock AgentCore hosts the analysis code. This keeps model calls off the investigation close path and lets the two Lambda functions run without permission to read responder notes, retrieve the PagerDuty token or invoke the model.
+```mermaid
+flowchart LR
+    Scheduler[EventBridge Scheduler] --> Discovery[Discovery Lambda] --> SQS --> Worker[Worker Lambda] --> AgentCore
+    Close[S3 close records] --> Discovery
+    Close --> AgentCore
+    Notes[S3 workspace snapshot] -->|Optional notes| AgentCore
+    PagerDuty --> AgentCore
+    AgentCore <-->|Excerpts and findings| Bedrock[Bedrock model]
+    AgentCore --> Report[S3 report]
+```
+
+The two Lambda functions find work and deliver it. Bedrock AgentCore hosts the analysis code. This keeps model calls off the investigation close path and lets the two Lambda functions run without permission to read workspace files, retrieve the PagerDuty token or invoke the model.
 
 | Step | Responsibility |
 | --- | --- |
@@ -14,11 +25,18 @@ The two Lambda functions find work and deliver it. Bedrock AgentCore hosts the a
 
 Both Lambdas use the same ZIP. Only AgentCore runs the ARM64 container image. Both packages include [shared/jobs.py](shared/jobs.py) so they agree on job identity and what counts as a complete report. Retries reuse a valid report. Concurrent runs can both call the model, but a conditional S3 write prevents one from overwriting the other's report.
 
-## What the evidence supports
+## Which audit artifacts does the agent review?
 
-The runtime reads the linked PagerDuty incident and the verified S3 versions of `notes.txt` and `workspace/notes.txt`, when present. The model receives numbered excerpts containing selected terms, incident status, timeline event types and coverage gaps, not raw notes. The runtime maps citation numbers back to source locations.
+**The agent verifies the investigation close, but does not yet review the full audit trail.** Verification establishes which files Boundary preserved, not what the responder did.
 
-For example, a note mentioning `rollout undo` does not prove anyone ran it or that it restored service. The report records findings, not actions or outcomes. It flags ECS Exec transcripts as missing because Boundary cannot yet reliably link a shell session to the investigation.
+| Source | Current use |
+| --- | --- |
+| S3 close records | Validate the close request, status, receipt, verification record and manifest. These identify the investigation and the exact S3 versions of the files copied at close. |
+| [Workspace snapshot at close](../../lambda/reap-investigations/close_finalization.py) | Read only `notes.txt` and `workspace/notes.txt` relative to the workspace root. Boundary does **not** create either file. If neither exists, the report flags a gap. |
+| [Task-exit snapshots and CloudWatch session logs](../../docs/runbooks/audit-log-access.md) | Not read. This includes task transfer reports, shell history and ECS Exec transcripts. The close records do not reliably link shell sessions to the investigation. |
+| PagerDuty | Read incident status and selected terms and event types from the incident, notes, alerts and timeline. This is incident context, not a record of shell activity. |
+
+The model receives numbered excerpts and coverage gaps, not raw files. The runtime maps citations back to their sources. A mention of `rollout undo`, for example, does not prove anyone ran it or that it restored service.
 
 ## Local development
 
